@@ -14,7 +14,29 @@ struct CloudAccount: Identifiable, Codable, Equatable {
 
 struct StreamEndpoint: Equatable, Hashable {
     let url: String
-    let route: String // "LAN" | "CF" | ""
+    let route: String // "LAN-UDP" | "WAN-UDP" | "LAN" | "WAN" | "CF" | ""
+    let isUdp: Bool
+    let udpHost: String
+    let udpPort: UInt16
+    let udpToken: String
+
+    init(url: String, route: String) {
+        self.url = url
+        self.route = route
+        self.isUdp = false
+        self.udpHost = ""
+        self.udpPort = 0
+        self.udpToken = ""
+    }
+
+    init(udpHost: String, udpPort: UInt16, token: String, route: String) {
+        self.url = "udp://\(udpHost):\(udpPort)"
+        self.route = route
+        self.isUdp = true
+        self.udpHost = udpHost
+        self.udpPort = udpPort
+        self.udpToken = token
+    }
 }
 
 struct CloudDevice: Identifiable, Codable, Equatable {
@@ -39,8 +61,25 @@ struct CloudDevice: Identifiable, Codable, Equatable {
 
     var endpoints: [StreamEndpoint] {
         var list: [StreamEndpoint] = []
+
+        if isCustom {
+            // Priority 1: Direct LAN UDP (zero TLS, 1-2ms home Wi-Fi, XOR-FEC)
+            if !lanIp.isEmpty {
+                list.append(StreamEndpoint(udpHost: lanIp, udpPort: 8898, token: token, route: "LAN-UDP"))
+            }
+            // Priority 2: Direct WAN UDP (12-25ms straight 4G/5G -> home port 8898, ZERO TCP throttling!)
+            if !wsUrl.isEmpty,
+               !wsUrl.contains("trycloudflare.com"),
+               let parsed = URL(string: wsUrl),
+               let host = parsed.host,
+               !host.isEmpty {
+                let port = UInt16(parsed.port ?? 8898)
+                list.append(StreamEndpoint(udpHost: host, udpPort: port, token: token, route: "WAN-UDP"))
+            }
+        }
+
+        // Priority 3+: Automatic TCP WebSocket fallback (works even on corporate Wi-Fi blocking UDP!)
         if !lanRawWsUrl.isEmpty {
-            // Priority 1: Direct zero-TLS LAN TCP with TCP_NODELAY + WMM AC_VI (1-3ms!)
             list.append(StreamEndpoint(url: lanRawWsUrl, route: "LAN"))
         }
         if !lanTlsWsUrl.isEmpty {

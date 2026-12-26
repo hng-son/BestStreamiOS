@@ -11,11 +11,10 @@ final class DisplayLayerBox {
     init(_ layer: AVSampleBufferDisplayLayer) { self.layer = layer }
 }
 
-/// Dual-Queue Zero-Contention Native Stream Engine:
-/// - `videoQueue` (userInteractive): receives H.264 stream + feeds `AVSampleBufferDisplayLayer` DIRECTLY off Main Thread
-///   (Apple Silicon DCP hardware overlay — 0% GPU shader load, 0% Main Thread blocking, zero thermal throttling!).
-/// - `ctrlQueue` (userInteractive): completely isolated dedicated `/ctrl` `DirectWebSocket` (`TCP_NODELAY`) so
-///   120Hz touch packets fire in <0.2ms without EVER waiting behind incoming 8 Mbps video frames!
+/// Dual-Stack Zero-Contention Native Stream Engine (CloudPhone 3.0):
+/// - Priority 1/2: Pure UDP (`DirectUdpTransport` with Block XOR-FEC + 2x Reliable Touch) -> zero TCP throttling on 4G/5G!
+/// - Priority 3+: Automatic TCP WebSocket (`DirectWebSocket` + isolated `/ctrl` queue) if UDP is blocked.
+/// - Video frames enqueue directly onto Apple Silicon `AVSampleBufferDisplayLayer` off Main Thread.
 final class StreamController: ObservableObject {
     let deviceKey: String
     let isCustom: Bool
@@ -25,6 +24,7 @@ final class StreamController: ObservableObject {
     private var endpoints: [StreamEndpoint]
     private var onTokenExpired: (() -> Void)?
 
+    private var udpTransport: DirectUdpTransport?
     private var mediaSocket: DirectWebSocket?
     private var ctrlSocket: DirectWebSocket?
     private var activeUrl: String = ""
@@ -32,7 +32,7 @@ final class StreamController: ObservableObject {
     private var stopped = false
     private var retryCount = 0
     private var retryWorkItem: DispatchWorkItem?
-    private var lanFallbackWorkItem: DispatchWorkItem?
+    private var fastFallbackWorkItem: DispatchWorkItem?
     private var tailFlushWorkItem: DispatchWorkItem?
     private var statsTimer: DispatchSourceTimer?
 
@@ -40,15 +40,13 @@ final class StreamController: ObservableObject {
     private let ctrlQueue = DispatchQueue(label: "com.cloudphone.ios.ctrl", qos: .userInteractive)
     private let parser = H264Parser()
     private var displayBox: DisplayLayerBox?
-    private var lastKeyframeSample: CMSampleBuffer?
 
-    // Atomic-like screen dimensions read on ctrlQueue (updated on videoQueue; Int word-sized on arm64)
     private var screenW: Int = 720
     private var screenH: Int = 1280
     private var fpsFrames: Int = 0
     private var bytesThisSecond: Int = 0
     private var statsTickCount: Int = 0
-    private var cfTicksSinceLanProbe: Int = 0
+    private var extTicksSinceLanProbe: Int = 0
     private var rttPingMs: Double = -1
     private var hasConnectedOnce = false
     private var lastKeyReqAt: CFTimeInterval = 0
@@ -65,6 +63,10 @@ final class StreamController: ObservableObject {
         self.onTokenExpired = onTokenExpired
     }
 
+    private var isLanRoute: Bool {
+        activeRoute == "LAN" || activeRoute == "LAN-UDP"
+    }
+
     func setEndpoints(_ newEndpoints: [StreamEndpoint], onTokenExpired: (() -> Void)? = nil) {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
@@ -72,10 +74,10 @@ final class StreamController: ObservableObject {
             if self.endpoints == newEndpoints { return }
             self.endpoints = newEndpoints
             let stillValid = newEndpoints.contains { $0.url == self.activeUrl }
-            let disconnected = self.mediaSocket == nil || !(self.mediaSocket?.isReady ?? false)
+            let disconnected = (self.udpTransport == nil && self.mediaSocket == nil)
             if !stillValid || disconnected || self.currentState == .error || self.currentState == .reconnecting {
                 self.retryCount = 0
-                self.closeSocketsOnly()
+                self.closeTransportsOnly(sendBye: false)
                 if !self.stopped && !newEndpoints.isEmpty {
                     self.connect(epIndex: 0)
                 }
@@ -87,7 +89,7 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
             self.stopped = false
-            if self.mediaSocket != nil { return }
+            if self.udpTransport != nil || self.mediaSocket != nil { return }
             self.connect(epIndex: 0)
         }
     }
@@ -119,8 +121,12 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
             self.audioWanted = enabled
-            LowLatencyAudioEngine.shared.setLanMode(self.activeRoute == "LAN")
-            self.sendMedia(ScrcpyProtocol.encodeAudioToggle(enabled: enabled))
+            LowLatencyAudioEngine.shared.setLanMode(self.isLanRoute)
+            if let udp = self.udpTransport {
+                udp.updateFlags(audioWanted: enabled, wakeWanted: self.wakeWanted)
+            } else {
+                self.sendMedia(ScrcpyProtocol.encodeAudioToggle(enabled: enabled))
+            }
         }
     }
 
@@ -129,7 +135,10 @@ final class StreamController: ObservableObject {
             guard let self = self else { return }
             self.wakeWanted = wanted
             if wanted && self.currentState == .standby {
-                if let sock = self.mediaSocket, sock.isReady {
+                if let udp = self.udpTransport {
+                    udp.updateFlags(audioWanted: self.audioWanted, wakeWanted: true)
+                    udp.sendControl(ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeWakeStandby), reliable: true)
+                } else if let sock = self.mediaSocket, sock.isReady {
                     self.sendMedia(ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeWakeStandby))
                 } else {
                     self.stopped = false
@@ -144,7 +153,12 @@ final class StreamController: ObservableObject {
             guard let self = self else { return }
             self.wakeWanted = false
             self.audioWanted = false
-            self.sendMedia(ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeRestoreNormal))
+            let pkt = ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeRestoreNormal)
+            if let udp = self.udpTransport {
+                udp.sendControl(pkt, reliable: true)
+            } else {
+                self.sendMedia(pkt)
+            }
             self.publishTelemetry { t in
                 t.state = .standby
                 t.message = "Đang ngắt"
@@ -156,7 +170,7 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
             self.retryCount = 0
-            self.closeSocketsOnly()
+            self.closeTransportsOnly(sendBye: true)
             if !self.stopped {
                 self.connect(epIndex: startIndex)
             }
@@ -173,20 +187,26 @@ final class StreamController: ObservableObject {
                 }
             }
 
+            if let udp = self.udpTransport {
+                // UDP is stateless & wakes instantly: send fresh HELLO + IDR sync!
+                udp.updateFlags(audioWanted: self.audioWanted, wakeWanted: self.wakeWanted)
+                udp.requestCleanIdr()
+                return
+            }
+
             guard let sock = self.mediaSocket, sock.isReady else {
                 self.retryCount = 0
                 self.connect(epIndex: 0)
                 return
             }
 
-            // Probe liveness with 600ms Ping: if iOS suspended/killed TCP while locked, reconnect cleanly!
             var settled = false
             let deadTimer = DispatchWorkItem { [weak self, weak sock] in
                 guard !settled else { return }
                 settled = true
                 guard let self = self, let sock = sock, self.mediaSocket === sock else { return }
                 self.retryCount = 0
-                self.closeSocketsOnly()
+                self.closeTransportsOnly(sendBye: false)
                 if !self.stopped { self.connect(epIndex: 0) }
             }
             self.videoQueue.asyncAfter(deadline: .now() + .milliseconds(600), execute: deadTimer)
@@ -198,7 +218,7 @@ final class StreamController: ObservableObject {
                 guard let self = self, let sock = sock, self.mediaSocket === sock else { return }
                 if err != nil {
                     self.retryCount = 0
-                    self.closeSocketsOnly()
+                    self.closeTransportsOnly(sendBye: false)
                     if !self.stopped { self.connect(epIndex: 0) }
                 } else {
                     self.requestKeyframeLocked()
@@ -217,16 +237,52 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self, self.isCustom else { return }
             self.parser.forceWaitKeyframe()
-            self.sendMedia(ScrcpyProtocol.encodeQualitySwitch(profile: profile))
+            let pkt = ScrcpyProtocol.encodeQualitySwitch(profile: profile)
+            if let udp = self.udpTransport {
+                udp.sendControl(pkt, reliable: true)
+            } else {
+                self.sendMedia(pkt)
+            }
         }
     }
 
     func probeLanUpgrade() {
         videoQueue.async { [weak self] in
-            guard let self = self, !self.stopped, !self.probingLan, self.activeRoute != "LAN" else { return }
-            guard let lanEp = self.endpoints.first(where: { $0.route == "LAN" }),
-                  let url = URL(string: lanEp.url) else { return }
+            guard let self = self, !self.stopped, !self.probingLan, !self.isLanRoute else { return }
+            guard let lanEp = self.endpoints.first(where: { $0.route == "LAN-UDP" || $0.route == "LAN" }) else { return }
             self.probingLan = true
+
+            if lanEp.isUdp, let probe = DirectUdpTransport(host: lanEp.udpHost, port: lanEp.udpPort, token: lanEp.udpToken, queue: self.videoQueue) {
+                var settled = false
+                let timeout = DispatchWorkItem { [weak self] in
+                    guard !settled else { return }
+                    settled = true
+                    probe.close(sendBye: false)
+                    self?.probingLan = false
+                }
+                self.videoQueue.asyncAfter(deadline: .now() + .milliseconds(500), execute: timeout)
+                probe.onHelloAck = { [weak self] status, _, _, _ in
+                    guard !settled else { return }
+                    settled = true
+                    timeout.cancel()
+                    probe.close(sendBye: true)
+                    guard let self = self else { return }
+                    self.probingLan = false
+                    if status == 0 && !self.stopped && !self.isLanRoute {
+                        self.connect(epIndex: 0)
+                    }
+                }
+                probe.onClose = { [weak self] _ in
+                    guard !settled else { return }
+                    settled = true
+                    timeout.cancel()
+                    self?.probingLan = false
+                }
+                probe.start(audioWanted: false, wakeWanted: false)
+                return
+            }
+
+            guard let url = URL(string: lanEp.url) else { self.probingLan = false; return }
             let probe = DirectWebSocket(url: url, queue: self.videoQueue)
             var settled = false
             let timeout = DispatchWorkItem { [weak self] in
@@ -235,8 +291,7 @@ final class StreamController: ObservableObject {
                 probe.close()
                 self?.probingLan = false
             }
-            self.videoQueue.asyncAfter(deadline: .now() + .milliseconds(1200), execute: timeout)
-
+            self.videoQueue.asyncAfter(deadline: .now() + .milliseconds(1000), execute: timeout)
             probe.onOpen = { [weak self] in
                 guard !settled else { return }
                 settled = true
@@ -244,7 +299,7 @@ final class StreamController: ObservableObject {
                 probe.close()
                 guard let self = self else { return }
                 self.probingLan = false
-                if !self.stopped && self.activeRoute != "LAN" {
+                if !self.stopped && !self.isLanRoute {
                     self.connect(epIndex: 0)
                 }
             }
@@ -258,7 +313,7 @@ final class StreamController: ObservableObject {
         }
     }
 
-    // MARK: - Zero-Contention Express Touch & Control (Dedicated ctrlQueue!)
+    // MARK: - Zero-Contention Express Touch & Control
 
     func sendTouch(action: UInt8, normX: Double, normY: Double, pointerId: Int64) {
         let w = screenW
@@ -271,41 +326,60 @@ final class StreamController: ObservableObject {
             screenW: w,
             screenH: h
         )
-        let track = (action == ScrcpyProtocol.actionDown)
+        let reliable = (action != ScrcpyProtocol.actionMove)
+        if let udp = udpTransport {
+            udp.sendControl(pkt, reliable: reliable)
+            return
+        }
         ctrlQueue.async { [weak self] in
-            self?.sendCtrlPacketLocked(pkt, trackLatency: track)
+            self?.sendTcpCtrlPacketLocked(pkt)
         }
     }
 
     func sendKeyPress(_ key: ScrcpyProtocol.Keycode) {
         let down = ScrcpyProtocol.encodeKey(action: ScrcpyProtocol.actionDown, keycode: key.rawValue)
         let up = ScrcpyProtocol.encodeKey(action: ScrcpyProtocol.actionUp, keycode: key.rawValue)
+        if let udp = udpTransport {
+            udp.sendControl(down, reliable: true)
+            udp.sendControl(up, reliable: true)
+            return
+        }
         ctrlQueue.async { [weak self] in
-            self?.sendCtrlPacketLocked(down, trackLatency: true)
-            self?.sendCtrlPacketLocked(up, trackLatency: false)
+            self?.sendTcpCtrlPacketLocked(down)
+            self?.sendTcpCtrlPacketLocked(up)
         }
     }
 
     func sendText(_ text: String) {
         let pkts = ScrcpyProtocol.encodeTextOrClipboard(text)
+        if let udp = udpTransport {
+            for pkt in pkts { udp.sendControl(pkt, reliable: true) }
+            return
+        }
         ctrlQueue.async { [weak self] in
-            for pkt in pkts {
-                self?.sendCtrlPacketLocked(pkt, trackLatency: true)
-            }
+            for pkt in pkts { self?.sendTcpCtrlPacketLocked(pkt) }
         }
     }
 
     func sendRotate() {
         let pkt = ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeRotateDevice)
+        if let udp = udpTransport {
+            udp.sendControl(pkt, reliable: true)
+            return
+        }
         ctrlQueue.async { [weak self] in
-            self?.sendCtrlPacketLocked(pkt, trackLatency: true)
+            self?.sendTcpCtrlPacketLocked(pkt)
         }
     }
 
     func sendScreenPowerMode(on: Bool) {
         let pkt = ScrcpyProtocol.encodeScreenPowerMode(on: on)
+        if let udp = udpTransport {
+            udp.sendControl(pkt, reliable: true)
+            return
+        }
         ctrlQueue.async { [weak self] in
-            self?.sendCtrlPacketLocked(pkt, trackLatency: false)
+            self?.sendTcpCtrlPacketLocked(pkt)
         }
     }
 
@@ -319,9 +393,8 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
             self.stopped = true
-            self.closeSocketsOnly()
+            self.closeTransportsOnly(sendBye: true)
             self.displayBox = nil
-            self.lastKeyframeSample = nil
         }
     }
 
@@ -329,33 +402,155 @@ final class StreamController: ObservableObject {
 
     private func connect(epIndex: Int) {
         clearTimers()
-        closeSocketsOnly()
+        closeTransportsOnly(sendBye: false)
         guard !stopped, !endpoints.isEmpty else { return }
 
         let idx = epIndex < endpoints.count ? epIndex : 0
         let ep = endpoints[idx]
         let hasFallback = idx + 1 < endpoints.count
-        let isLanFastTry = (ep.route == "LAN" && hasFallback)
-
-        guard let url = URL(string: ep.url) else {
-            if hasFallback {
-                connect(epIndex: idx + 1)
-            } else {
-                publishTelemetry { $0.state = .error; $0.message = "Link stream không hợp lệ" }
-            }
-            return
-        }
 
         activeUrl = ep.url
         activeRoute = ep.route
-        cfTicksSinceLanProbe = 0
+        extTicksSinceLanProbe = 0
+        rttPingMs = -1
         parser.reset()
-        LowLatencyAudioEngine.shared.setLanMode(ep.route == "LAN")
+        LowLatencyAudioEngine.shared.setLanMode(ep.route == "LAN" || ep.route == "LAN-UDP")
 
         publishTelemetry { t in
             t.state = self.hasConnectedOnce ? .reconnecting : .connecting
             t.message = ""
             t.route = ep.route
+        }
+
+        if ep.isUdp {
+            connectUdp(ep: ep, epIndex: idx, hasFallback: hasFallback)
+        } else {
+            connectTcpWebSocket(ep: ep, epIndex: idx, hasFallback: hasFallback)
+        }
+    }
+
+    private func connectUdp(ep: StreamEndpoint, epIndex: Int, hasFallback: Bool) {
+        guard let udp = DirectUdpTransport(host: ep.udpHost, port: ep.udpPort, token: ep.udpToken, queue: videoQueue) else {
+            if hasFallback { connect(epIndex: epIndex + 1) }
+            return
+        }
+        udpTransport = udp
+
+        // Fast-try timeout: 350ms for LAN-UDP, 950ms for WAN-UDP -> automatically falls back to next endpoint!
+        if hasFallback {
+            let ms = (ep.route == "LAN-UDP") ? 350 : 950
+            let item = DispatchWorkItem { [weak self, weak udp] in
+                guard let self = self, let udp = udp, self.udpTransport === udp else { return }
+                if !udp.isAuthed {
+                    self.closeTransportsOnly(sendBye: false)
+                    self.connect(epIndex: epIndex + 1)
+                }
+            }
+            fastFallbackWorkItem = item
+            videoQueue.asyncAfter(deadline: .now() + .milliseconds(ms), execute: item)
+        }
+
+        udp.onHelloAck = { [weak self, weak udp] status, rttMs, w, h in
+            guard let self = self, let udp = udp, self.udpTransport === udp else { return }
+            self.fastFallbackWorkItem?.cancel()
+            self.fastFallbackWorkItem = nil
+
+            if rttMs >= 0 {
+                self.rttPingMs = self.rttPingMs < 0 ? rttMs : (self.rttPingMs * 0.6 + rttMs * 0.4)
+            }
+            if w >= 64 && h >= 64 && (w != self.screenW || h != self.screenH) {
+                self.screenW = w
+                self.screenH = h
+                self.publishTelemetry { t in
+                    t.videoWidth = w
+                    t.videoHeight = h
+                }
+            }
+
+            switch status {
+            case 0:
+                if self.currentState != .streaming {
+                    self.retryCount = 0
+                    self.hasConnectedOnce = true
+                    self.publishTelemetry { t in
+                        t.state = .streaming
+                        t.message = ""
+                        t.hasConnectedOnce = true
+                        t.route = ep.route
+                    }
+                }
+            case 1:
+                self.publishTelemetry { $0.state = .error; $0.message = "Sai mã truy cập máy riêng" }
+                self.closeTransportsOnly(sendBye: false)
+            case 2:
+                self.publishTelemetry { $0.state = .reconnecting; $0.message = "Đang khởi động..." }
+            case 3:
+                if self.wakeWanted {
+                    udp.updateFlags(audioWanted: self.audioWanted, wakeWanted: true)
+                    self.publishTelemetry { $0.state = .connecting; $0.message = "" }
+                } else {
+                    self.publishTelemetry { $0.state = .standby; $0.message = "Đang ngắt" }
+                }
+            default:
+                break
+            }
+        }
+
+        udp.onBytesReceived = { [weak self] count in
+            self?.bytesThisSecond += count
+        }
+
+        udp.onAudioPacket = { [weak self] adpcm in
+            guard let self = self, self.audioWanted else { return }
+            LowLatencyAudioEngine.shared.feedAdpcmPacket(adpcm)
+        }
+
+        udp.onFrameDropped = { [weak self] in
+            // Frame lost >1 packet in a FEC group -> lock cleanly onto next live IDR (<=1s), zero green smudges!
+            self?.parser.forceWaitKeyframe()
+        }
+
+        udp.onVideoFrame = { [weak self, weak udp] _, payload in
+            guard let self = self, let udp = udp, self.udpTransport === udp else { return }
+            let (justStarted, sample) = self.parser.pushFramedPacket(payload: payload)
+            if justStarted {
+                self.retryCount = 0
+                self.hasConnectedOnce = true
+                self.publishTelemetry { t in
+                    t.state = .streaming
+                    t.message = ""
+                    t.hasConnectedOnce = true
+                    t.route = ep.route
+                }
+            }
+            if let s = sample {
+                self.emitSampleDirect(s)
+            }
+        }
+
+        udp.onClose = { [weak self, weak udp] _ in
+            guard let self = self, let udp = udp, self.udpTransport === udp else { return }
+            if !udp.isAuthed && hasFallback {
+                self.closeTransportsOnly(sendBye: false)
+                self.connect(epIndex: epIndex + 1)
+                return
+            }
+            self.handleTransportClosed()
+        }
+
+        startStatsTimer()
+        udp.start(audioWanted: audioWanted, wakeWanted: wakeWanted)
+    }
+
+    private func connectTcpWebSocket(ep: StreamEndpoint, epIndex: Int, hasFallback: Bool) {
+        let isLanFastTry = (ep.route == "LAN" && hasFallback)
+        guard let url = URL(string: ep.url) else {
+            if hasFallback {
+                connect(epIndex: epIndex + 1)
+            } else {
+                publishTelemetry { $0.state = .error; $0.message = "Link stream không hợp lệ" }
+            }
+            return
         }
 
         let sock = DirectWebSocket(url: url, queue: videoQueue)
@@ -365,19 +560,18 @@ final class StreamController: ObservableObject {
             let item = DispatchWorkItem { [weak self, weak sock] in
                 guard let self = self, let sock = sock, self.mediaSocket === sock else { return }
                 if !self.parser.streamingStarted {
-                    self.closeSocketsOnly()
-                    self.connect(epIndex: idx + 1)
+                    self.closeTransportsOnly(sendBye: false)
+                    self.connect(epIndex: epIndex + 1)
                 }
             }
-            lanFallbackWorkItem = item
-            // 700ms gives iOS Wi-Fi wake-up plenty of room to lock onto LAN without falling back to Cloudflare
+            fastFallbackWorkItem = item
             videoQueue.asyncAfter(deadline: .now() + .milliseconds(700), execute: item)
         }
 
         sock.onMessage = { [weak self, weak sock] msg in
             guard let self = self, let sock = sock, self.mediaSocket === sock else { return }
-            self.lanFallbackWorkItem?.cancel()
-            self.lanFallbackWorkItem = nil
+            self.fastFallbackWorkItem?.cancel()
+            self.fastFallbackWorkItem = nil
             switch msg {
             case .text(let txt):
                 _ = self.handleJsonText(txt)
@@ -390,11 +584,11 @@ final class StreamController: ObservableObject {
         sock.onClose = { [weak self, weak sock] _ in
             guard let self = self, let sock = sock, self.mediaSocket === sock else { return }
             if !self.parser.streamingStarted && isLanFastTry && hasFallback {
-                self.closeSocketsOnly()
-                self.connect(epIndex: idx + 1)
+                self.closeTransportsOnly(sendBye: false)
+                self.connect(epIndex: epIndex + 1)
                 return
             }
-            self.handleSocketClosed()
+            self.handleTransportClosed()
         }
 
         startStatsTimer()
@@ -421,7 +615,6 @@ final class StreamController: ObservableObject {
     }
 
     private func handleBinaryMessage(_ raw: Data) {
-        // 1. PixelCloud 48kHz stereo IMA-ADPCM audio: [0xA1, 0x50, ...]
         if raw.count > 10 && raw[0] == 0xA1 && raw[1] == 0x50 {
             if audioWanted {
                 LowLatencyAudioEngine.shared.feedAdpcmPacket(raw)
@@ -429,12 +622,11 @@ final class StreamController: ObservableObject {
             return
         }
 
-        // 2. PixelCloud v2.x exact 0.0ms framed H.264 Access Unit: [0xA2, flags, ...annex_b]
         if raw.count > 2 && raw[0] == 0xA2 {
             let payload = raw.subdata(in: 2..<raw.count)
             let (justStarted, sample) = parser.pushFramedPacket(payload: payload)
             if justStarted {
-                onStreamStarted()
+                onTcpStreamStarted()
             }
             if let s = sample {
                 emitSampleDirect(s)
@@ -442,7 +634,6 @@ final class StreamController: ObservableObject {
             return
         }
 
-        // JSON inside binary frame
         if raw.count >= 2 && raw.count < 128 && raw[0] == 0x7B,
            let txt = String(data: raw, encoding: .utf8),
            handleJsonText(txt) {
@@ -451,7 +642,7 @@ final class StreamController: ObservableObject {
 
         let (justStarted, samples) = parser.pushRawMessage(raw)
         if justStarted {
-            onStreamStarted()
+            onTcpStreamStarted()
         }
         for s in samples {
             emitSampleDirect(s)
@@ -459,10 +650,10 @@ final class StreamController: ObservableObject {
         scheduleTailFlush()
     }
 
-    private func onStreamStarted() {
+    private func onTcpStreamStarted() {
         retryCount = 0
         hasConnectedOnce = true
-        LowLatencyAudioEngine.shared.setLanMode(activeRoute == "LAN")
+        LowLatencyAudioEngine.shared.setLanMode(isLanRoute)
         publishTelemetry { t in
             t.state = .streaming
             t.message = ""
@@ -479,7 +670,7 @@ final class StreamController: ObservableObject {
         }
     }
 
-    private func measureRttPing() {
+    private func measureTcpRttPing() {
         guard let sock = mediaSocket, sock.isReady else { return }
         let t0 = CACurrentMediaTime()
         sock.sendPing { [weak self, weak sock] err in
@@ -491,8 +682,6 @@ final class StreamController: ObservableObject {
         }
     }
 
-    /// Directly enqueues CMSampleBuffer onto Apple's thread-safe `AVSampleBufferDisplayLayer` OFF the Main Thread!
-    /// - Zero GPU shader pass, zero `nextDrawable()` stall, zero Main Thread touch interference!
     private func emitSampleDirect(_ sample: ParsedVideoSample) {
         fpsFrames += 1
         var dimsChanged = false
@@ -504,9 +693,6 @@ final class StreamController: ObservableObject {
                 t.videoWidth = sample.width
                 t.videoHeight = sample.height
             }
-        }
-        if sample.isKeyframe {
-            lastKeyframeSample = sample.sampleBuffer
         }
 
         guard let layer = displayBox?.layer else { return }
@@ -559,7 +745,7 @@ final class StreamController: ObservableObject {
         if code == 10 {
             wakeWanted = false
             publishTelemetry { $0.state = .standby; $0.message = "Đang ngắt" }
-            closeSocketsOnly()
+            closeTransportsOnly(sendBye: false)
             return true
         }
         if !parser.streamingStarted {
@@ -567,19 +753,19 @@ final class StreamController: ObservableObject {
             if !isCustom, let cb = onTokenExpired, now - lastTokenRefreshAt > 15 {
                 lastTokenRefreshAt = now
                 publishTelemetry { $0.state = .reconnecting; $0.message = "" }
-                closeSocketsOnly()
+                closeTransportsOnly(sendBye: false)
                 DispatchQueue.main.async { cb() }
                 return true
             }
             let msg = (json["message"] as? String) ?? "Phiên stream hết hạn"
             publishTelemetry { $0.state = .error; $0.message = msg }
-            closeSocketsOnly()
+            closeTransportsOnly(sendBye: false)
         }
         return true
     }
 
-    private func handleSocketClosed() {
-        closeSocketsOnly()
+    private func handleTransportClosed() {
+        closeTransportsOnly(sendBye: false)
         if stopped || currentState == .error || (currentState == .standby && !wakeWanted) {
             return
         }
@@ -598,8 +784,7 @@ final class StreamController: ObservableObject {
         mediaSocket?.sendBinary(data)
     }
 
-    /// Runs exclusively on `ctrlQueue` for zero video-queue contention!
-    private func sendCtrlPacketLocked(_ data: Data, trackLatency: Bool) {
+    private func sendTcpCtrlPacketLocked(_ data: Data) {
         if let ct = ctrlSocket, ct.isReady {
             ct.sendBinary(data)
             return
@@ -615,7 +800,11 @@ final class StreamController: ObservableObject {
         let now = CACurrentMediaTime()
         if now - lastKeyReqAt >= 0.45 {
             lastKeyReqAt = now
-            sendMedia(ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeResetVideo))
+            if let udp = udpTransport {
+                udp.requestCleanIdr()
+            } else {
+                sendMedia(ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeResetVideo))
+            }
         }
     }
 
@@ -630,8 +819,8 @@ final class StreamController: ObservableObject {
             self.fpsFrames = 0
             let kbps = (self.bytesThisSecond * 8) / 1000
             self.bytesThisSecond = 0
-            if self.currentState == .streaming && self.statsTickCount % 2 == 1 {
-                self.measureRttPing()
+            if self.udpTransport == nil && self.currentState == .streaming && self.statsTickCount % 2 == 1 {
+                self.measureTcpRttPing()
             }
             let lat = self.rttPingMs >= 0 ? Int(self.rttPingMs.rounded()) : -1
             self.publishTelemetry { t in
@@ -640,11 +829,10 @@ final class StreamController: ObservableObject {
                 t.latencyMs = lat
             }
 
-            // Periodic 10-second LAN upgrade probe if currently on WAN/CF while back at home Wi-Fi
-            if self.isCustom && self.activeRoute != "LAN" && self.currentState == .streaming {
-                self.cfTicksSinceLanProbe += 1
-                if self.cfTicksSinceLanProbe >= 10 {
-                    self.cfTicksSinceLanProbe = 0
+            if self.isCustom && !self.isLanRoute && self.currentState == .streaming {
+                self.extTicksSinceLanProbe += 1
+                if self.extTicksSinceLanProbe >= 10 {
+                    self.extTicksSinceLanProbe = 0
                     self.probeLanUpgrade()
                 }
             }
@@ -656,16 +844,18 @@ final class StreamController: ObservableObject {
     private func clearTimers() {
         retryWorkItem?.cancel()
         retryWorkItem = nil
-        lanFallbackWorkItem?.cancel()
-        lanFallbackWorkItem = nil
+        fastFallbackWorkItem?.cancel()
+        fastFallbackWorkItem = nil
         tailFlushWorkItem?.cancel()
         tailFlushWorkItem = nil
         statsTimer?.cancel()
         statsTimer = nil
     }
 
-    private func closeSocketsOnly() {
+    private func closeTransportsOnly(sendBye: Bool) {
         clearTimers()
+        udpTransport?.close(sendBye: sendBye)
+        udpTransport = nil
         mediaSocket?.close()
         mediaSocket = nil
         ctrlQueue.async { [weak self] in
@@ -744,7 +934,7 @@ final class StreamSessionPool {
         for ctrl in map.values {
             if ctrl.telemetry.state == .reconnecting || ctrl.telemetry.state == .idle {
                 ctrl.reconnect(startIndex: 0)
-            } else if ctrl.telemetry.state == .streaming && ctrl.telemetry.route != "LAN" {
+            } else if ctrl.telemetry.state == .streaming && ctrl.telemetry.route != "LAN" && ctrl.telemetry.route != "LAN-UDP" {
                 ctrl.probeLanUpgrade()
             }
         }
@@ -757,7 +947,7 @@ final class StreamSessionPool {
                 ctrl.reconnect(startIndex: 0)
             } else if ctrl.telemetry.state == .streaming {
                 ctrl.resumeFromBackground()
-                if ctrl.telemetry.route != "LAN" {
+                if ctrl.telemetry.route != "LAN" && ctrl.telemetry.route != "LAN-UDP" {
                     ctrl.probeLanUpgrade()
                 }
             }

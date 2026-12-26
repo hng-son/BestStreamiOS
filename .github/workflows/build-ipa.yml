@@ -69,12 +69,12 @@ jobs:
           mkdir -p out/Payload
           cp -R "$APP_PATH" out/Payload/CloudPhone.app
           cd out
-          zip -qry CloudPhone-iOS-2.3.0.ipa Payload
-          ls -lh CloudPhone-iOS-2.3.0.ipa
+          zip -qry CloudPhone-iOS-3.0.0.ipa Payload
+          ls -lh CloudPhone-iOS-3.0.0.ipa
 
       - name: Upload CloudPhone IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CloudPhone-iOS-2.3.0.ipa
-          path: out/CloudPhone-iOS-2.3.0.ipa
+          name: CloudPhone-iOS-3.0.0.ipa
+          path: out/CloudPhone-iOS-3.0.0.ipa
           retention-days: 30

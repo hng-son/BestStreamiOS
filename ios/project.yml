@@ -22,8 +22,8 @@ targets:
         PRODUCT_NAME: CloudPhone
         PRODUCT_BUNDLE_IDENTIFIER: com.cloudphone.ios
         CP_SYNC_URL: ""
-        MARKETING_VERSION: "2.3.0"
-        CURRENT_PROJECT_VERSION: "4"
+        MARKETING_VERSION: "3.0.0"
+        CURRENT_PROJECT_VERSION: "5"
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         TARGETED_DEVICE_FAMILY: "1,2"
