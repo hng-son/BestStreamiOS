@@ -4,6 +4,7 @@ import SwiftUI
 struct CloudPhoneApp: App {
     @StateObject private var vm = AppViewModel()
     @Environment(\.scenePhase) private var scenePhase
+    @State private var wasInBackground = false
 
     var body: some Scene {
         WindowGroup {
@@ -39,14 +40,20 @@ struct CloudPhoneApp: App {
                 vm.boot()
             }
             .onChange(of: scenePhase) { phase in
-                if phase == .active {
-                    LowLatencyAudioEngine.shared.resumeIfEnabled()
-                    StreamSessionPool.shared.ensureAllAliveOnResume()
-                    Task {
-                        await vm.syncPersonalDevice(explicitToken: nil, silent: true)
-                    }
-                } else if phase == .background {
+                if phase == .background {
+                    wasInBackground = true
                     LowLatencyAudioEngine.shared.resetTiming()
+                } else if phase == .active {
+                    // ONLY reset/resume when returning from actual background (lock screen / app switch)!
+                    // NEVER interrupt or flush live video/audio on `.inactive` (iOS notification banners / volume HUD)!
+                    if wasInBackground {
+                        wasInBackground = false
+                        LowLatencyAudioEngine.shared.resumeIfEnabled()
+                        StreamSessionPool.shared.ensureAllAliveOnResume()
+                        Task {
+                            await vm.syncPersonalDevice(explicitToken: nil, silent: true)
+                        }
+                    }
                 }
             }
         }

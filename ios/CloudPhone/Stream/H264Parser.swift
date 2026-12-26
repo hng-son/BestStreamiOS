@@ -253,9 +253,11 @@ final class H264Parser {
         guard copyStatus == kCMBlockBufferNoErr else { return nil }
 
         frameIndex += 1
+        // Use real host clock PTS + DisplayImmediately so CoreMedia NEVER throttles or stalls behind synthetic 60fps timing!
+        let nowPts = CMClockGetTime(CMClockGetHostTimeClock())
         var timing = CMSampleTimingInfo(
-            duration: CMTime(value: 1, timescale: 60),
-            presentationTimeStamp: CMTime(value: frameIndex, timescale: 60),
+            duration: .invalid,
+            presentationTimeStamp: nowPts,
             decodeTimeStamp: .invalid
         )
         var sampleSize = totalAvcc

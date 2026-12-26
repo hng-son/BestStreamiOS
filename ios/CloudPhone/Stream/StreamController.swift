@@ -36,10 +36,11 @@ final class StreamController: ObservableObject {
     private var tailFlushWorkItem: DispatchWorkItem?
     private var statsTimer: DispatchSourceTimer?
 
-    private let videoQueue = DispatchQueue(label: "com.cloudphone.ios.video", qos: .userInteractive)
-    private let ctrlQueue = DispatchQueue(label: "com.cloudphone.ios.ctrl", qos: .userInteractive)
+    private let videoQueue = DispatchQueue(label: "com.cloudphone.ios.video", qos: .userInteractive, autoreleaseFrequency: .workItem)
+    private let ctrlQueue = DispatchQueue(label: "com.cloudphone.ios.ctrl", qos: .userInteractive, autoreleaseFrequency: .workItem)
     private let parser = H264Parser()
     private var displayBox: DisplayLayerBox?
+    private var perfActivity: NSObjectProtocol?
 
     private var screenW: Int = 720
     private var screenH: Int = 1280
@@ -89,6 +90,13 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
             self.stopped = false
+            if self.perfActivity == nil {
+                // Force Apple iOS XNU scheduler & silicon clocks to MAX unthrottled real-time performance!
+                self.perfActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .latencyCritical],
+                    reason: "CloudPhone Unthrottled Realtime Stream"
+                )
+            }
             if self.udpTransport != nil || self.mediaSocket != nil { return }
             self.connect(epIndex: 0)
         }
@@ -394,6 +402,10 @@ final class StreamController: ObservableObject {
             guard let self = self else { return }
             self.stopped = true
             self.closeTransportsOnly(sendBye: true)
+            if let act = self.perfActivity {
+                ProcessInfo.processInfo.endActivity(act)
+                self.perfActivity = nil
+            }
             self.displayBox = nil
         }
     }
@@ -702,6 +714,13 @@ final class StreamController: ObservableObject {
             if !sample.isKeyframe { return }
         } else if dimsChanged {
             layer.flush()
+        } else if !layer.isReadyForMoreMediaData {
+            // Never let iOS notification/compositor back up the decode queue -> flush & stay 0ms real-time!
+            layer.flush()
+            if !sample.isKeyframe {
+                parser.forceWaitKeyframe()
+                return
+            }
         }
         layer.enqueue(sample.sampleBuffer)
     }

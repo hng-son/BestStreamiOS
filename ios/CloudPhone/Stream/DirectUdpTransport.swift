@@ -392,9 +392,10 @@ private final class UdpFrameReassembler {
         var droppedIncomplete = false
         if frameId > newestSeenId || (newestSeenId - frameId) > 10_000 {
             newestSeenId = frameId
-            // Evict any incomplete frames older than newest - 2 (strict zero-latency cap!)
+            // Allow a 5-frame UDP reorder window (~80ms) before evicting genuinely lost frames!
+            // Prevents 0.2ms out-of-order UDP packets from triggering false 1-second keyframe freezes.
             let staleIds = slots.keys.filter { id in
-                newestSeenId > id && (newestSeenId - id) >= 3 && (newestSeenId - id) < 10_000
+                newestSeenId > id && (newestSeenId - id) >= 5 && (newestSeenId - id) < 10_000
             }
             for sid in staleIds {
                 slots.removeValue(forKey: sid)
@@ -444,13 +445,15 @@ private final class UdpFrameReassembler {
 
         if let assembled = slot.assembleIfComplete() {
             slots.removeValue(forKey: frameId)
-            // Also drop any older incomplete frames now superseded by this complete frame
+            // Drop any much older incomplete frames superseded by this complete frame (only flag loss if >= 2 behind)
             let older = slots.keys.filter { id in
                 frameId > id && (frameId - id) < 10_000
             }
-            if !older.isEmpty {
-                for oid in older { slots.removeValue(forKey: oid) }
-                droppedIncomplete = true
+            for oid in older {
+                slots.removeValue(forKey: oid)
+                if (frameId - oid) >= 2 {
+                    droppedIncomplete = true
+                }
             }
             lastDeliveredId = frameId
             return (CompleteFrame(flags: slot.flags, data: assembled), droppedIncomplete)

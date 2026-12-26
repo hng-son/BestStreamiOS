@@ -54,6 +54,7 @@ final class VideoTouchUIView: UIView {
         isMultipleTouchEnabled = true
         displayLayer.backgroundColor = UIColor.black.cgColor
         displayLayer.videoGravity = .resize
+        displayLayer.preventsDisplaySleepDuringVideoPlayback = true
         layer.addSublayer(displayLayer)
     }
 
