@@ -244,7 +244,7 @@ final class H264Parser {
         if waitingForKey && !isKey { return nil }
         if isKey { waitingForKey = false }
 
-        // Single-copy direct pack into CMBlockBuffer!
+        // Single-copy direct pack into CMBlockBuffer (MUST pass kCMBlockBufferAssureMemoryNowFlag when memoryBlock == nil!)
         var blockBuffer: CMBlockBuffer?
         let statusBB = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
@@ -254,7 +254,7 @@ final class H264Parser {
             customBlockSource: nil,
             offsetToData: 0,
             dataLength: totalAvcc,
-            flags: 0,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
             blockBufferOut: &blockBuffer
         )
         guard statusBB == kCMBlockBufferNoErr, let bb = blockBuffer else { return nil }
@@ -268,21 +268,33 @@ final class H264Parser {
             totalLengthOut: &dstLen,
             dataPointerOut: &dstPtr
         )
-        guard ptrStatus == kCMBlockBufferNoErr, let dst = dstPtr, dstLen >= totalAvcc else { return nil }
-
-        data.withUnsafeBytes { raw in
-            guard let srcBase = raw.baseAddress else { return }
-            var outOffset = 0
-            for (start, len) in slices {
-                let u = UInt32(len)
-                let dstU8 = UnsafeMutableRawPointer(dst).advanced(by: outOffset).assumingMemoryBound(to: UInt8.self)
-                dstU8[0] = UInt8((u >> 24) & 0xFF)
-                dstU8[1] = UInt8((u >> 16) & 0xFF)
-                dstU8[2] = UInt8((u >> 8) & 0xFF)
-                dstU8[3] = UInt8(u & 0xFF)
-                memcpy(UnsafeMutableRawPointer(dst).advanced(by: outOffset + 4), srcBase.advanced(by: start), len)
-                outOffset += 4 + len
+        if ptrStatus == kCMBlockBufferNoErr, let dst = dstPtr, dstLen >= totalAvcc {
+            data.withUnsafeBytes { raw in
+                guard let srcBase = raw.baseAddress else { return }
+                var outOffset = 0
+                for (start, len) in slices {
+                    let u = UInt32(len)
+                    let dstU8 = UnsafeMutableRawPointer(dst).advanced(by: outOffset).assumingMemoryBound(to: UInt8.self)
+                    dstU8[0] = UInt8((u >> 24) & 0xFF)
+                    dstU8[1] = UInt8((u >> 16) & 0xFF)
+                    dstU8[2] = UInt8((u >> 8) & 0xFF)
+                    dstU8[3] = UInt8(u & 0xFF)
+                    memcpy(UnsafeMutableRawPointer(dst).advanced(by: outOffset + 4), srcBase.advanced(by: start), len)
+                    outOffset += 4 + len
+                }
             }
+        } else {
+            var avcc = Data(capacity: totalAvcc)
+            for (start, len) in slices {
+                var lenBE = UInt32(len).bigEndian
+                withUnsafeBytes(of: &lenBE) { avcc.append(contentsOf: $0) }
+                avcc.append(data.subdata(in: (data.startIndex + start)..<(data.startIndex + start + len)))
+            }
+            let copyStatus = avcc.withUnsafeBytes { raw -> OSStatus in
+                guard let base = raw.baseAddress else { return -1 }
+                return CMBlockBufferReplaceDataBytes(with: base, blockBuffer: bb, offsetIntoDestination: 0, dataLength: totalAvcc)
+            }
+            guard copyStatus == kCMBlockBufferNoErr else { return nil }
         }
 
         frameIndex += 1

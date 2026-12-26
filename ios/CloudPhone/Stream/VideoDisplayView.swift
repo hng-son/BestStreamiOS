@@ -83,6 +83,10 @@ final class VideoTouchUIView: UIView {
         let m = MetalCasRenderer()
         layer.addSublayer(m.metalLayer)
         metalRenderer = m
+        if videoRect.width > 1 && videoRect.height > 1 {
+            let scale = window?.screen.scale ?? UIScreen.main.scale
+            m.updateLayout(frame: videoRect, scale: scale)
+        }
         setNeedsLayout()
         return m
     }
