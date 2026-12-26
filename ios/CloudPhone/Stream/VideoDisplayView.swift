@@ -16,18 +16,21 @@ enum Haptics {
     }
 }
 
-/// Pure UIKit zero-copy Apple DCP Hardware Overlay (`AVSampleBufferDisplayLayer`) + zero-throttle sub-pixel multi-touch.
-/// - Video frames are enqueued directly off Main Thread (`videoQueue`), so UIKit touch runs with 0ms Main Thread blocking!
-/// - Zero GPU shader pass, zero `nextDrawable()` stall, zero `CVMetalTextureCache` pool leak.
+/// Dual-Engine Native Surface:
+/// - `gpuMode == .off` (or preview cards): Apple DCP `AVSampleBufferDisplayLayer` (0% GPU).
+/// - `gpuMode == .crisp / .ultra`: Full-Power Apple A14+ Metal GPU CAS + Vivid OLED (`MetalCasRenderer`, 100% background queue!).
+/// - Direct sub-pixel 120Hz multi-touch firing on isolated `ctrlQueue` (0.0ms video contention!).
 final class VideoTouchUIView: UIView {
     let displayLayer = AVSampleBufferDisplayLayer()
+    private var metalRenderer: MetalCasRenderer?
 
     var controller: StreamController? {
         didSet {
             if oldValue !== controller {
                 oldValue?.detachDisplayLayerIfMatches(displayLayer)
                 displayLayer.flushAndRemoveImage()
-                controller?.attachDisplayLayer(displayLayer)
+                metalRenderer?.invalidateDecoder()
+                attachCurrentController()
             }
         }
     }
@@ -36,6 +39,13 @@ final class VideoTouchUIView: UIView {
     var touchLocked: Bool = false
     var fitMode: DisplayFitMode = .fill {
         didSet { if oldValue != fitMode { setNeedsLayout() } }
+    }
+    var gpuMode: GpuEnhanceMode = .off {
+        didSet {
+            if oldValue != gpuMode {
+                applyGpuMode()
+            }
+        }
     }
     var videoWidth: Int = 720 {
         didSet { if oldValue != videoWidth { setNeedsLayout() } }
@@ -64,6 +74,50 @@ final class VideoTouchUIView: UIView {
 
     deinit {
         controller?.detachDisplayLayerIfMatches(displayLayer)
+        metalRenderer?.invalidateDecoder()
+    }
+
+    private func ensureMetalIfNeeded() -> MetalCasRenderer? {
+        guard interactive, gpuMode != .off else { return nil }
+        if let m = metalRenderer { return m }
+        let m = MetalCasRenderer()
+        layer.addSublayer(m.metalLayer)
+        metalRenderer = m
+        setNeedsLayout()
+        return m
+    }
+
+    private func attachCurrentController() {
+        let useMetal = interactive && gpuMode != .off && SharedGpuPipeline.shared.pipelineState != nil
+        let metal = useMetal ? ensureMetalIfNeeded() : nil
+        metal?.setEnhancement(sharpen: gpuMode.sharpen, vivid: gpuMode.vivid)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.isHidden = useMetal
+        metalRenderer?.metalLayer.isHidden = !useMetal
+        CATransaction.commit()
+        controller?.attachDisplay(layer: displayLayer, metal: metal, useMetal: useMetal)
+    }
+
+    private func applyGpuMode() {
+        let useMetal = interactive && gpuMode != .off && SharedGpuPipeline.shared.pipelineState != nil
+        if useMetal {
+            let metal = ensureMetalIfNeeded()
+            metal?.setEnhancement(sharpen: gpuMode.sharpen, vivid: gpuMode.vivid)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        displayLayer.isHidden = useMetal
+        metalRenderer?.metalLayer.isHidden = !useMetal
+        CATransaction.commit()
+        if let ctrl = controller {
+            if useMetal && metalRenderer != nil {
+                ctrl.attachDisplay(layer: displayLayer, metal: metalRenderer, useMetal: true)
+            } else {
+                ctrl.setUseMetal(false)
+            }
+        }
+        setNeedsLayout()
     }
 
     override func layoutSubviews() {
@@ -107,7 +161,6 @@ final class VideoTouchUIView: UIView {
                     height: h
                 )
             } else {
-                // Fullscreen Fill cleanly below Notch/StatusBar -> 100% bottom edge (390x797pt on iPhone 12 Pro)
                 videoRect = CGRect(
                     x: safe.left,
                     y: safe.top,
@@ -121,6 +174,11 @@ final class VideoTouchUIView: UIView {
         CATransaction.setDisableActions(true)
         displayLayer.frame = videoRect
         CATransaction.commit()
+
+        if let m = metalRenderer {
+            let scale = window?.screen.scale ?? UIScreen.main.scale
+            m.updateLayout(frame: videoRect, scale: scale)
+        }
     }
 
     private func normalizedPoint(for touch: UITouch) -> (Double, Double) {
@@ -180,6 +238,7 @@ struct NativeVideoSurface: UIViewRepresentable {
     let interactive: Bool
     let touchLocked: Bool
     let fitMode: DisplayFitMode
+    let gpuMode: GpuEnhanceMode
     let videoWidth: Int
     let videoHeight: Int
 
@@ -188,6 +247,7 @@ struct NativeVideoSurface: UIViewRepresentable {
         view.interactive = interactive
         view.touchLocked = touchLocked
         view.fitMode = fitMode
+        view.gpuMode = gpuMode
         view.videoWidth = videoWidth
         view.videoHeight = videoHeight
         view.controller = controller
@@ -198,6 +258,7 @@ struct NativeVideoSurface: UIViewRepresentable {
         uiView.interactive = interactive
         uiView.touchLocked = touchLocked
         uiView.fitMode = fitMode
+        uiView.gpuMode = gpuMode
         uiView.videoWidth = videoWidth
         uiView.videoHeight = videoHeight
         if uiView.controller !== controller {

@@ -35,6 +35,7 @@ struct FullscreenView: View {
                         controller: ctrl,
                         touchLocked: vm.lockedKeys.contains(currentDevice.key),
                         fitMode: vm.prefs.fsMode,
+                        gpuMode: vm.prefs.gpuMode,
                         showHud: vm.prefs.showHud
                     )
                     .id(currentDevice.key)
@@ -287,6 +288,29 @@ struct FullscreenView: View {
                         Haptics.light()
                         vm.prefs.fsMode = .fill
                         vm.savePrefs()
+                    }
+                }
+                .padding(3)
+                .background(CPTheme.bg)
+                .overlay(RoundedRectangle(cornerRadius: 10).stroke(CPTheme.border, lineWidth: 1))
+                .cornerRadius(10)
+
+                // Metal GPU CAS + Vivid OLED Enhancer (0% Main Thread blocking)
+                HStack(spacing: 4) {
+                    ForEach(GpuEnhanceMode.allCases, id: \.self) { m in
+                        Button {
+                            Haptics.light()
+                            vm.prefs.gpuMode = m
+                            vm.savePrefs()
+                        } label: {
+                            Text(m.label)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(vm.prefs.gpuMode == m ? CPTheme.accentFg : CPTheme.textSub)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(vm.prefs.gpuMode == m ? CPTheme.accent : Color.clear)
+                                .cornerRadius(7)
+                        }
                     }
                 }
                 .padding(3)
@@ -628,6 +652,7 @@ private struct FullscreenStreamCanvas: View {
     @ObservedObject var controller: StreamController
     let touchLocked: Bool
     let fitMode: DisplayFitMode
+    let gpuMode: GpuEnhanceMode
     let showHud: Bool
 
     var body: some View {
@@ -637,6 +662,7 @@ private struct FullscreenStreamCanvas: View {
                 interactive: true,
                 touchLocked: touchLocked,
                 fitMode: fitMode,
+                gpuMode: gpuMode,
                 videoWidth: controller.telemetry.videoWidth,
                 videoHeight: controller.telemetry.videoHeight
             )

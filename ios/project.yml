@@ -22,8 +22,8 @@ targets:
         PRODUCT_NAME: CloudPhone
         PRODUCT_BUNDLE_IDENTIFIER: com.cloudphone.ios
         CP_SYNC_URL: ""
-        MARKETING_VERSION: "3.1.0"
-        CURRENT_PROJECT_VERSION: "6"
+        MARKETING_VERSION: "3.2.0"
+        CURRENT_PROJECT_VERSION: "7"
         SWIFT_VERSION: "5.9"
         IPHONEOS_DEPLOYMENT_TARGET: "16.0"
         TARGETED_DEVICE_FAMILY: "1,2"
@@ -36,7 +36,10 @@ targets:
         ENABLE_BITCODE: NO
     dependencies:
       - sdk: AVFoundation.framework
+      - sdk: CoreGraphics.framework
       - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: Metal.framework
       - sdk: VideoToolbox.framework
       - sdk: QuartzCore.framework
       - sdk: Network.framework

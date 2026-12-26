@@ -305,6 +305,7 @@ private struct DeviceLivePreviewContent: View {
                 interactive: false,
                 touchLocked: true,
                 fitMode: .fit,
+                gpuMode: .off,
                 videoWidth: controller.telemetry.videoWidth,
                 videoHeight: controller.telemetry.videoHeight
             )

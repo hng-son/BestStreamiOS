@@ -23,6 +23,7 @@ final class DirectUdpTransport {
     private let port: UInt16
     private let token: String
     private let queue: DispatchQueue
+    private let ctrlQueue: DispatchQueue
     private let connection: NWConnection
 
     private var closed = false
@@ -43,12 +44,13 @@ final class DirectUdpTransport {
     var onFrameDropped: (() -> Void)?
     var onClose: ((Error?) -> Void)?
 
-    init?(host: String, port: UInt16, token: String, queue: DispatchQueue) {
+    init?(host: String, port: UInt16, token: String, queue: DispatchQueue, ctrlQueue: DispatchQueue) {
         guard let nwPort = NWEndpoint.Port(rawValue: port) else { return nil }
         self.host = host
         self.port = port
         self.token = token
         self.queue = queue
+        self.ctrlQueue = ctrlQueue
 
         let params = NWParameters.udp
         params.serviceClass = .bestEffort
@@ -92,8 +94,9 @@ final class DirectUdpTransport {
         }
     }
 
+    /// Fires on dedicated `ctrlQueue` — NEVER waits behind incoming UDP video packets on `videoQueue`!
     func sendControl(_ payload: Data, reliable: Bool) {
-        queue.async { [weak self] in
+        ctrlQueue.async { [weak self] in
             guard let self = self, !self.closed else { return }
             let seq = self.ctrlSeq
             self.ctrlSeq &+= 1
@@ -107,8 +110,7 @@ final class DirectUdpTransport {
 
             self.sendRaw(pkt)
             if reliable {
-                // Redundant 2nd copy 4ms later for zero lost taps/keys on 4G (deduped by seq on Pixel 3!)
-                self.queue.asyncAfter(deadline: .now() + .milliseconds(4)) { [weak self] in
+                self.ctrlQueue.asyncAfter(deadline: .now() + .milliseconds(4)) { [weak self] in
                     guard let self = self, !self.closed else { return }
                     self.sendRaw(pkt)
                 }

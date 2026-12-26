@@ -127,15 +127,47 @@ enum DisplayFitMode: String, Codable {
 }
 
 enum StreamQuality: Int, Codable, CaseIterable {
+    case max1080 = 3
     case hd1080 = 0
     case smooth720 = 1
     case lite540 = 2
 
     var label: String {
         switch self {
+        case .max1080: return "1080p Max"
         case .hd1080: return "1080p"
-        case .smooth720: return "720p (4G)"
+        case .smooth720: return "720p 4G"
         case .lite540: return "540p"
+        }
+    }
+}
+
+enum GpuEnhanceMode: Int, Codable, CaseIterable {
+    case off = 0
+    case crisp = 1
+    case ultra = 2
+
+    var label: String {
+        switch self {
+        case .off: return "GPU: Tắt"
+        case .crisp: return "GPU: Nét"
+        case .ultra: return "GPU: Max"
+        }
+    }
+
+    var sharpen: Float {
+        switch self {
+        case .off: return 0.0
+        case .crisp: return 0.60
+        case .ultra: return 1.0
+        }
+    }
+
+    var vivid: Float {
+        switch self {
+        case .off: return 0.0
+        case .crisp: return 0.35
+        case .ultra: return 0.85
         }
     }
 }
@@ -184,6 +216,7 @@ struct UiPrefs: Codable {
     var gridLive: Bool = true
     var fsMode: DisplayFitMode = .fill
     var quality: StreamQuality = .hd1080
+    var gpuMode: GpuEnhanceMode = .crisp
     var audioLevel: AudioBoostLevel = .loud
     var showHud: Bool = false
     var menuPos: BubbleRatioPos = BubbleRatioPos(rx: 0.98, ry: 0.28)
@@ -191,7 +224,7 @@ struct UiPrefs: Codable {
     var switchPos: BubbleRatioPos = BubbleRatioPos(rx: 0.98, ry: 0.68)
 
     enum CodingKeys: String, CodingKey {
-        case gridColumns, gridLive, fsMode, quality, audioLevel, showHud, menuPos, lockPos, switchPos
+        case gridColumns, gridLive, fsMode, quality, gpuMode, audioLevel, showHud, menuPos, lockPos, switchPos
     }
 
     init() {}
@@ -202,6 +235,7 @@ struct UiPrefs: Codable {
         gridLive = (try? c.decode(Bool.self, forKey: .gridLive)) ?? true
         fsMode = (try? c.decode(DisplayFitMode.self, forKey: .fsMode)) ?? .fill
         quality = (try? c.decode(StreamQuality.self, forKey: .quality)) ?? .hd1080
+        gpuMode = (try? c.decode(GpuEnhanceMode.self, forKey: .gpuMode)) ?? .crisp
         audioLevel = (try? c.decode(AudioBoostLevel.self, forKey: .audioLevel)) ?? .loud
         showHud = (try? c.decode(Bool.self, forKey: .showHud)) ?? false
         menuPos = (try? c.decode(BubbleRatioPos.self, forKey: .menuPos)) ?? BubbleRatioPos(rx: 0.98, ry: 0.28)

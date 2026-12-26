@@ -5,10 +5,17 @@ import Network
 import QuartzCore
 import UIKit
 
-/// Weak wrapper so Wall preview or Fullscreen AVSampleBufferDisplayLayer can attach/detach cleanly.
+/// Weak wrapper supporting seamless live switch between Apple DCP (`AVSampleBufferDisplayLayer`)
+/// and Full-Power Metal GPU CAS (`MetalCasRenderer`)!
 final class DisplayLayerBox {
     weak var layer: AVSampleBufferDisplayLayer?
-    init(_ layer: AVSampleBufferDisplayLayer) { self.layer = layer }
+    weak var metal: MetalCasRenderer?
+    var useMetal: Bool
+    init(layer: AVSampleBufferDisplayLayer, metal: MetalCasRenderer?, useMetal: Bool) {
+        self.layer = layer
+        self.metal = metal
+        self.useMetal = useMetal
+    }
 }
 
 /// Dual-Stack Zero-Contention Native Stream Engine (CloudPhone 3.0):
@@ -102,17 +109,32 @@ final class StreamController: ObservableObject {
         }
     }
 
-    func attachDisplayLayer(_ layer: AVSampleBufferDisplayLayer) {
+    func attachDisplay(layer: AVSampleBufferDisplayLayer, metal: MetalCasRenderer?, useMetal: Bool) {
         startIfNeeded()
         videoQueue.async { [weak self] in
             guard let self = self else { return }
-            self.displayBox = DisplayLayerBox(layer)
-            DispatchQueue.main.async {
-                if layer.status == .failed {
-                    layer.flush()
+            self.displayBox = DisplayLayerBox(layer: layer, metal: metal, useMetal: useMetal)
+            if !useMetal {
+                DispatchQueue.main.async {
+                    if layer.status == .failed {
+                        layer.flush()
+                    }
                 }
             }
             self.requestKeyframeLocked()
+        }
+    }
+
+    func setUseMetal(_ useMetal: Bool) {
+        videoQueue.async { [weak self] in
+            guard let self = self, let box = self.displayBox else { return }
+            if box.useMetal != useMetal {
+                box.useMetal = useMetal
+                if !useMetal {
+                    box.metal?.invalidateDecoder()
+                }
+                self.requestKeyframeLocked()
+            }
         }
     }
 
@@ -194,6 +216,7 @@ final class StreamController: ObservableObject {
                     layer.flush()
                 }
             }
+            self.displayBox?.metal?.invalidateDecoder()
 
             if let udp = self.udpTransport {
                 // UDP is stateless & wakes instantly: send fresh HELLO + IDR sync!
@@ -260,7 +283,7 @@ final class StreamController: ObservableObject {
             guard let lanEp = self.endpoints.first(where: { $0.route == "LAN-UDP" || $0.route == "LAN" }) else { return }
             self.probingLan = true
 
-            if lanEp.isUdp, let probe = DirectUdpTransport(host: lanEp.udpHost, port: lanEp.udpPort, token: lanEp.udpToken, queue: self.videoQueue) {
+            if lanEp.isUdp, let probe = DirectUdpTransport(host: lanEp.udpHost, port: lanEp.udpPort, token: lanEp.udpToken, queue: self.videoQueue, ctrlQueue: self.ctrlQueue) {
                 var settled = false
                 let timeout = DispatchWorkItem { [weak self] in
                     guard !settled else { return }
@@ -442,7 +465,7 @@ final class StreamController: ObservableObject {
     }
 
     private func connectUdp(ep: StreamEndpoint, epIndex: Int, hasFallback: Bool) {
-        guard let udp = DirectUdpTransport(host: ep.udpHost, port: ep.udpPort, token: ep.udpToken, queue: videoQueue) else {
+        guard let udp = DirectUdpTransport(host: ep.udpHost, port: ep.udpPort, token: ep.udpToken, queue: videoQueue, ctrlQueue: ctrlQueue) else {
             if hasFallback { connect(epIndex: epIndex + 1) }
             return
         }
@@ -707,7 +730,14 @@ final class StreamController: ObservableObject {
             }
         }
 
-        guard let layer = displayBox?.layer else { return }
+        guard let box = displayBox else { return }
+        if box.useMetal, let metal = box.metal {
+            metal.enqueueSample(sample) { [weak self] in
+                self?.requestKeyframe()
+            }
+            return
+        }
+        guard let layer = box.layer else { return }
         if layer.status == .failed {
             layer.flush()
             requestKeyframeLocked()
@@ -715,7 +745,6 @@ final class StreamController: ObservableObject {
         } else if dimsChanged {
             layer.flush()
         } else if !layer.isReadyForMoreMediaData {
-            // Never let iOS notification/compositor back up the decode queue -> flush & stay 0ms real-time!
             layer.flush()
             if !sample.isKeyframe {
                 parser.forceWaitKeyframe()
