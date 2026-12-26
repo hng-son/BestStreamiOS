@@ -1,0 +1,8 @@
+.DS_Store
+ios/CloudPhone.xcodeproj/
+ios/build/
+out/
+*.ipa
+*.zip
+*.xcworkspace/xcuserdata/
+*.xcuserdatad/

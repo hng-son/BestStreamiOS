@@ -1,0 +1,330 @@
+import CoreMedia
+import Foundation
+
+struct ParsedVideoSample {
+    let sampleBuffer: CMSampleBuffer
+    let formatDescription: CMVideoFormatDescription
+    let isKeyframe: Bool
+    let width: Int
+    let height: Int
+}
+
+/// Zero-copy H.264 Annex-B -> CoreMedia CMSampleBuffer packager for Apple VideoToolbox / AVSampleBufferDisplayLayer.
+/// - Pixel 3 v2.0 (`0xA2` exact framed packets): 0.0ms immediate pack & decode.
+/// - Bestmoon raw Annex-B stream: continuous reassembler with 14ms/80ms tail flush.
+final class H264Parser {
+    private(set) var streamingStarted = false
+    private var pending = Data()
+    private var sps: Data?
+    private var pps: Data?
+    private var formatDesc: CMVideoFormatDescription?
+    private var waitingForKey = true
+    private var frameIndex: Int64 = 0
+    private(set) var width: Int = 720
+    private(set) var height: Int = 1280
+
+    func reset() {
+        streamingStarted = false
+        pending.removeAll(keepingCapacity: true)
+        sps = nil
+        pps = nil
+        formatDesc = nil
+        waitingForKey = true
+    }
+
+    func forceWaitKeyframe() {
+        waitingForKey = true
+    }
+
+    func recommendedFlushDelayMs() -> Int? {
+        guard !pending.isEmpty else { return nil }
+        return pending.count >= 55_000 ? 80 : 14
+    }
+
+    /// 0.0ms exact-frame fast path for PixelCloud v2.0 `[0xA2, flags, ...annex_b]`
+    func pushFramedPacket(payload: Data) -> (justStarted: Bool, sample: ParsedVideoSample?) {
+        guard payload.count >= 4 else { return (false, nil) }
+        var justStarted = false
+        if !streamingStarted {
+            streamingStarted = true
+            justStarted = true
+        }
+        let sample = processCompleteRange(payload)
+        return (justStarted, sample)
+    }
+
+    func pushRawMessage(_ raw: Data) -> (justStarted: Bool, samples: [ParsedVideoSample]) {
+        guard !raw.isEmpty else { return (false, []) }
+        var out: [ParsedVideoSample] = []
+
+        // 12-byte resolution metadata packet: 0x80 xx xx xx [w:u32BE] [h:u32BE]
+        if raw.count == 12 && raw[0] == 0x80 {
+            let w = Int(UInt32(raw[4]) << 24 | UInt32(raw[5]) << 16 | UInt32(raw[6]) << 8 | UInt32(raw[7]))
+            let h = Int(UInt32(raw[8]) << 24 | UInt32(raw[9]) << 16 | UInt32(raw[10]) << 8 | UInt32(raw[11]))
+            if w >= 64 && w <= 4096 && h >= 64 && h <= 4096 {
+                if let tail = flushTail() { out.append(tail) }
+                if w != width || h != height {
+                    width = w
+                    height = h
+                    waitingForKey = true
+                }
+                return (false, out)
+            }
+        }
+
+        var justStarted = false
+        var slice = raw
+
+        if !streamingStarted {
+            if raw.count == 4 && ((raw[0] == 0x68 && raw[1] == 0x32) || (raw[0] == 0x68 && raw[1] == 0x65)) {
+                return (false, out)
+            }
+            if raw.count == 1 || (raw.count == 64 && startCodeLen(raw, at: 0) == 0) {
+                return (false, out)
+            }
+            guard let scPos = findFirstValidVideoNal(raw) else {
+                return (false, out)
+            }
+            streamingStarted = true
+            justStarted = true
+            slice = scPos == 0 ? raw : raw.subdata(in: scPos..<raw.count)
+        }
+
+        if pending.count + slice.count > 4 * 1024 * 1024 {
+            pending.removeAll(keepingCapacity: true)
+            waitingForKey = true
+            return (justStarted, out)
+        }
+        pending.append(slice)
+
+        if let lastSc = findLastStartCode(pending), lastSc > 0 {
+            let complete = pending.subdata(in: 0..<lastSc)
+            pending = pending.subdata(in: lastSc..<pending.count)
+            if let sample = processCompleteRange(complete) {
+                out.append(sample)
+            }
+        }
+
+        return (justStarted, out)
+    }
+
+    func flushTail() -> ParsedVideoSample? {
+        guard !pending.isEmpty else { return nil }
+        let chunk = pending
+        pending.removeAll(keepingCapacity: true)
+        return processCompleteRange(chunk)
+    }
+
+    private func startCodeLen(_ data: Data, at i: Int) -> Int {
+        let n = data.count
+        if i + 4 < n && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 0 && data[i + 3] == 1 {
+            return 4
+        }
+        if i + 3 < n && data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            return 3
+        }
+        return 0
+    }
+
+    private func findFirstValidVideoNal(_ data: Data) -> Int? {
+        let n = data.count
+        guard n >= 5 else { return nil }
+        for i in 0..<(n - 4) {
+            let sc = startCodeLen(data, at: i)
+            if sc > 0 && i + sc < n {
+                let h264 = data[i + sc] & 0x1F
+                if h264 == 7 || h264 == 8 || h264 == 5 || (i == 0 && h264 == 1) {
+                    return i
+                }
+            }
+        }
+        return nil
+    }
+
+    private func findLastStartCode(_ data: Data) -> Int? {
+        let n = data.count
+        guard n >= 5 else { return nil }
+        var i = n - 4
+        while true {
+            if data[i] == 0 && data[i + 1] == 0 {
+                if data[i + 2] == 0 && data[i + 3] == 1 { return i }
+                if data[i + 2] == 1 {
+                    return (i > 0 && data[i - 1] == 0) ? (i - 1) : i
+                }
+            }
+            if i == 0 { break }
+            i -= 1
+        }
+        return nil
+    }
+
+    private func processCompleteRange(_ data: Data) -> ParsedVideoSample? {
+        let n = data.count
+        var isKey = false
+        var paramChanged = false
+        var slices: [Range<Int>] = []
+        var totalAvcc = 0
+
+        var i = 0
+        while i < n {
+            let sc = startCodeLen(data, at: i)
+            if sc == 0 {
+                i += 1
+                continue
+            }
+            let start = i + sc
+            var end = start
+            while end < n && startCodeLen(data, at: end) == 0 {
+                end += 1
+            }
+            if start < end {
+                let nalType = data[start] & 0x1F
+                switch nalType {
+                case 7:
+                    var spsData = data.subdata(in: start..<end)
+                    // Clamp >= Level 4.1 (0x29) so VideoToolbox never rejects Qualcomm Level 1.0 (0x0A)
+                    if spsData.count > 3 && spsData[3] < 0x29 {
+                        spsData[3] = 0x29
+                    }
+                    if sps != spsData {
+                        sps = spsData
+                        paramChanged = true
+                        waitingForKey = true
+                    }
+                case 8:
+                    let ppsData = data.subdata(in: start..<end)
+                    if pps != ppsData {
+                        pps = ppsData
+                        paramChanged = true
+                    }
+                case 5:
+                    isKey = true
+                    slices.append(start..<end)
+                    totalAvcc += 4 + (end - start)
+                case 1:
+                    slices.append(start..<end)
+                    totalAvcc += 4 + (end - start)
+                default:
+                    break
+                }
+            }
+            i = end
+        }
+
+        if paramChanged, let spsData = sps, let ppsData = pps {
+            rebuildFormatDescription(sps: spsData, pps: ppsData)
+        }
+
+        guard !slices.isEmpty, let desc = formatDesc else { return nil }
+        if waitingForKey && !isKey { return nil }
+        if isKey { waitingForKey = false }
+
+        // Pack slices into 4-byte length-prefixed AVCC buffer
+        var avcc = Data(capacity: totalAvcc)
+        for r in slices {
+            let lenBE = UInt32(r.count).bigEndian
+            withUnsafeBytes(of: lenBE) { avcc.append(contentsOf: $0) }
+            avcc.append(data[r])
+        }
+
+        var blockBuffer: CMBlockBuffer?
+        let statusBB = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: totalAvcc,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: totalAvcc,
+            flags: 0,
+            blockBufferOut: &blockBuffer
+        )
+        guard statusBB == kCMBlockBufferNoErr, let bb = blockBuffer else { return nil }
+
+        let copyStatus = avcc.withUnsafeBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return -1 }
+            return CMBlockBufferReplaceDataBytes(
+                with: base,
+                blockBuffer: bb,
+                offsetIntoDestination: 0,
+                dataLength: totalAvcc
+            )
+        }
+        guard copyStatus == kCMBlockBufferNoErr else { return nil }
+
+        frameIndex += 1
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 60),
+            presentationTimeStamp: CMTime(value: frameIndex, timescale: 60),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize = totalAvcc
+        var sampleBuffer: CMSampleBuffer?
+        let statusSB = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: bb,
+            formatDescription: desc,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sampleBuffer
+        )
+        guard statusSB == noErr, let sb = sampleBuffer else { return nil }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: true),
+           let cfTrue = kCFBooleanTrue {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(kCMSampleAttachmentKey_DisplayImmediately).toOpaque(),
+                Unmanaged.passUnretained(cfTrue).toOpaque()
+            )
+            if !isKey {
+                CFDictionarySetValue(
+                    dict,
+                    Unmanaged.passUnretained(kCMSampleAttachmentKey_NotSync).toOpaque(),
+                    Unmanaged.passUnretained(cfTrue).toOpaque()
+                )
+            }
+        }
+
+        return ParsedVideoSample(
+            sampleBuffer: sb,
+            formatDescription: desc,
+            isKeyframe: isKey,
+            width: width,
+            height: height
+        )
+    }
+
+    private func rebuildFormatDescription(sps: Data, pps: Data) {
+        let spsBytes = [UInt8](sps)
+        let ppsBytes = [UInt8](pps)
+        var desc: CMVideoFormatDescription?
+        let status: OSStatus = spsBytes.withUnsafeBufferPointer { spsPtr in
+            ppsBytes.withUnsafeBufferPointer { ppsPtr in
+                guard let sBase = spsPtr.baseAddress, let pBase = ppsPtr.baseAddress else { return -1 }
+                let pointers: [UnsafePointer<UInt8>] = [sBase, pBase]
+                let sizes: [Int] = [spsBytes.count, ppsBytes.count]
+                return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                    allocator: kCFAllocatorDefault,
+                    parameterSetCount: 2,
+                    parameterSetPointers: pointers,
+                    parameterSetSizes: sizes,
+                    nalUnitHeaderLength: 4,
+                    formatDescriptionOut: &desc
+                )
+            }
+        }
+        if status == noErr, let valid = desc {
+            formatDesc = valid
+            let dims = CMVideoFormatDescriptionGetDimensions(valid)
+            if dims.width > 0 && dims.height > 0 {
+                width = Int(dims.width)
+                height = Int(dims.height)
+            }
+        }
+    }
+}

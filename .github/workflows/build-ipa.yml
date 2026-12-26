@@ -1,0 +1,80 @@
+name: Build CloudPhone iOS IPA
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Install XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o /tmp/xcodegen.zip
+            unzip -q /tmp/xcodegen.zip -d /tmp/xcodegen
+            sudo cp /tmp/xcodegen/xcodegen/bin/xcodegen /usr/local/bin/xcodegen
+            sudo chmod +x /usr/local/bin/xcodegen
+            sudo mkdir -p /usr/local/share/xcodegen
+            sudo cp -R /tmp/xcodegen/xcodegen/share/xcodegen/* /usr/local/share/xcodegen/
+          fi
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: ios
+        run: xcodegen generate
+
+      - name: Build unsigned arm64 Release app
+        working-directory: ios
+        env:
+          SYNC_ENDPOINT: ${{ secrets.SYNC_ENDPOINT }}
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project CloudPhone.xcodeproj \
+            -scheme CloudPhone \
+            -configuration Release \
+            -sdk iphoneos \
+            -arch arm64 \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            ONLY_ACTIVE_ARCH=NO \
+            "CP_SYNC_URL=${SYNC_ENDPOINT}" \
+            build 2>&1 | tee build.log || {
+              grep -E "error:|BUILD FAILED" build.log | head -n 30 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
+              exit 65
+            }
+
+      - name: Package CloudPhone.ipa
+        run: |
+          APP_PATH="ios/build/DerivedData/Build/Products/Release-iphoneos/CloudPhone.app"
+          test -d "$APP_PATH"
+          mkdir -p out/Payload
+          cp -R "$APP_PATH" out/Payload/CloudPhone.app
+          cd out
+          zip -qry CloudPhone-iOS-2.3.0.ipa Payload
+          ls -lh CloudPhone-iOS-2.3.0.ipa
+
+      - name: Upload CloudPhone IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CloudPhone-iOS-2.3.0.ipa
+          path: out/CloudPhone-iOS-2.3.0.ipa
+          retention-days: 30
