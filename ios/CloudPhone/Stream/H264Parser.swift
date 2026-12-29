@@ -19,9 +19,12 @@ final class H264Parser {
     private var pps: Data?
     private var formatDesc: CMVideoFormatDescription?
     private var waitingForKey = true
+    private(set) var droppedWhileWaiting = 0
     private var frameIndex: Int64 = 0
     private(set) var width: Int = 720
     private(set) var height: Int = 1280
+
+    var isWaitingForKeyframe: Bool { waitingForKey }
 
     func reset() {
         streamingStarted = false
@@ -30,15 +33,20 @@ final class H264Parser {
         pps = nil
         formatDesc = nil
         waitingForKey = true
+        droppedWhileWaiting = 0
     }
 
     func forceWaitKeyframe() {
         waitingForKey = true
     }
 
+    /// Adaptive Bestmoon Cloud tail-flush (prevents mid-frame truncation on 40–100ms WAN RTT while staying snappy on small P-frames).
     func recommendedFlushDelayMs() -> Int? {
         guard !pending.isEmpty else { return nil }
-        return pending.count >= 55_000 ? 80 : 14
+        let n = pending.count
+        if n >= 48_000 { return 110 }
+        if n >= 8_000 { return 42 }
+        return 18
     }
 
     /// 0.0ms exact-frame fast path for PixelCloud UDP & `[0xA2, flags, ...annex_b]`
@@ -80,7 +88,7 @@ final class H264Parser {
             if raw.count == 4 && ((raw[b] == 0x68 && raw[b + 1] == 0x32) || (raw[b] == 0x68 && raw[b + 1] == 0x65)) {
                 return (false, out)
             }
-            if raw.count == 1 {
+            if raw.count == 1 || (raw.count == 64 && raw.withUnsafeBytes({ startCodeLen($0.bindMemory(to: UInt8.self), count: raw.count, at: 0) }) == 0) {
                 return (false, out)
             }
             guard let scPos = findFirstValidVideoNal(raw) else {
@@ -241,8 +249,14 @@ final class H264Parser {
         }
 
         guard !slices.isEmpty, let desc = formatDesc else { return nil }
-        if waitingForKey && !isKey { return nil }
-        if isKey { waitingForKey = false }
+        if waitingForKey && !isKey {
+            droppedWhileWaiting += 1
+            return nil
+        }
+        if isKey {
+            waitingForKey = false
+            droppedWhileWaiting = 0
+        }
 
         // Single-copy direct pack into CMBlockBuffer (MUST pass kCMBlockBufferAssureMemoryNowFlag when memoryBlock == nil!)
         var blockBuffer: CMBlockBuffer?

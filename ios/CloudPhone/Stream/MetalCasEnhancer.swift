@@ -141,6 +141,7 @@ final class MetalCasRenderer {
     private var sharpenAmount: Float = 0.55
     private var vividAmount: Float = 0.4
     private var lastPixelBuffer: CVPixelBuffer?
+    private var consecutiveDecodeErrors = 0
 
     init() {
         let pipe = SharedGpuPipeline.shared
@@ -228,14 +229,24 @@ final class MetalCasRenderer {
                 guard let self = self else { return }
                 if decStatus == noErr, let pb = imageBuffer {
                     os_unfair_lock_lock(&self.lock)
+                    self.consecutiveDecodeErrors = 0
                     self.lastPixelBuffer = pb
                     os_unfair_lock_unlock(&self.lock)
                     self.renderQueue.async { [weak self] in
                         self?.drawPixelBuffer(pb)
                     }
-                } else if decStatus == kVTInvalidSessionErr || decStatus == kVTVideoDecoderMalfunctionErr {
-                    self.invalidateDecoder()
-                    onResetNeeded()
+                } else {
+                    os_unfair_lock_lock(&self.lock)
+                    self.consecutiveDecodeErrors += 1
+                    let errs = self.consecutiveDecodeErrors
+                    os_unfair_lock_unlock(&self.lock)
+                    if decStatus == kVTInvalidSessionErr || decStatus == kVTVideoDecoderMalfunctionErr || errs >= 3 {
+                        os_unfair_lock_lock(&self.lock)
+                        self.consecutiveDecodeErrors = 0
+                        os_unfair_lock_unlock(&self.lock)
+                        self.invalidateDecoder()
+                        onResetNeeded()
+                    }
                 }
             }
 

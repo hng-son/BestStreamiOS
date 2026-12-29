@@ -175,6 +175,9 @@ struct WallView: View {
                 menuOpen = false
                 vm.prefs.gridLive.toggle()
                 vm.savePrefs()
+                if !vm.prefs.gridLive {
+                    StreamSessionPool.shared.pauseAll()
+                }
             }
             wallMenuRow(icon: "square.grid.2x2", label: "Hiển thị", value: "\(vm.prefs.gridColumns) cột") {
                 menuOpen = false

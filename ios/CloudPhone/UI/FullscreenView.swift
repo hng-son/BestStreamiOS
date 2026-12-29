@@ -148,6 +148,9 @@ struct FullscreenView: View {
             activeController?.setAudioEnabled(false)
             activeController?.setWakeWanted(false)
             LowLatencyAudioEngine.shared.setLevel(.off)
+            if vm.screen != .fullscreen {
+                StreamSessionPool.shared.clearFocus()
+            }
         }
     }
 
@@ -158,6 +161,7 @@ struct FullscreenView: View {
         currentDevice = dev
         vm.focusedDevice = dev
 
+        StreamSessionPool.shared.focusOnly(dev.key)
         let ctrl = vm.acquireStream(for: dev)
         activeController = ctrl
 

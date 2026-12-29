@@ -4,6 +4,7 @@ import Foundation
 import Network
 import QuartzCore
 import UIKit
+import os
 
 /// Weak wrapper supporting seamless live switch between Apple DCP (`AVSampleBufferDisplayLayer`)
 /// and Full-Power Metal GPU CAS (`MetalCasRenderer`)!
@@ -18,10 +19,14 @@ final class DisplayLayerBox {
     }
 }
 
-/// Dual-Stack Zero-Contention Native Stream Engine (CloudPhone 3.0):
-/// - Priority 1/2: Pure UDP (`DirectUdpTransport` with Block XOR-FEC + 2x Reliable Touch) -> zero TCP throttling on 4G/5G!
-/// - Priority 3+: Automatic TCP WebSocket (`DirectWebSocket` + isolated `/ctrl` queue) if UDP is blocked.
-/// - Video frames enqueue directly onto Apple Silicon `AVSampleBufferDisplayLayer` off Main Thread.
+/// Dual-Stack Zero-Contention Native Stream Engine (CloudPhone 3.3):
+/// - Local / Personal (`LAN-UDP`, `WAN-UDP`): Pure UDP with Block XOR-FEC + 2x Reliable Touch on `ctrlQueue`.
+/// - Cloud (`Bestmoon` TCP WebSocket):
+///   * Zero-hop thread-safe touch send directly on `NWConnection` (bypasses `videoQueue` H.264 parsing!)
+///     + smart `12ms` move coalescing & `maxInFlight = 3` backpressure so rapid scrolling never delays taps!
+///   * Strict Ping/Pong + touch-response watchdog (auto-reconnects silently on half-open/frozen Cloud proxies).
+///   * `waitingForKey` auto-recovery (if Cloud stays stuck waiting for IDR >= 2.2s while P-frames flow, silently reconnects for instant clean IDR).
+///   * `StreamSessionPool.focusOnly(_:)` pauses hidden grid previews while fullscreen is open so 100% bandwidth & decoder go to active phone!
 final class StreamController: ObservableObject {
     let deviceKey: String
     let isCustom: Bool
@@ -31,12 +36,23 @@ final class StreamController: ObservableObject {
     private var endpoints: [StreamEndpoint]
     private var onTokenExpired: (() -> Void)?
 
+    // Lock-protected fast references so touch events bypass `videoQueue` completely!
+    private var sockLock = os_unfair_lock_s()
+    private var _fastUdp: DirectUdpTransport?
+    private var _fastMediaSocket: DirectWebSocket?
+    private var _fastCtrlSocket: DirectWebSocket?
+    private var _fastScreenW: Int = 720
+    private var _fastScreenH: Int = 1280
+    private var _fastLastCloudMoveAt: CFTimeInterval = 0
+    private var _fastLastCtrlSentAt: CFTimeInterval = 0
+
     private var udpTransport: DirectUdpTransport?
     private var mediaSocket: DirectWebSocket?
     private var ctrlSocket: DirectWebSocket?
     private var activeUrl: String = ""
     private var activeRoute: String = ""
     private var stopped = false
+    private var pausedByFocus = false
     private var retryCount = 0
     private var retryWorkItem: DispatchWorkItem?
     private var fastFallbackWorkItem: DispatchWorkItem?
@@ -64,6 +80,13 @@ final class StreamController: ObservableObject {
     private var probingLan = false
     private var currentState: StreamState = .idle
 
+    // Cloud/TCP anti-freeze watchdog state (videoQueue only)
+    private var pingInFlightSince: CFTimeInterval = 0
+    private var consecutivePingFailures: Int = 0
+    private var waitingKeySince: CFTimeInterval = 0
+    private var backpressureCount: Int = 0
+    private var lastWatchdogLogAt: CFTimeInterval = 0
+
     init(deviceKey: String, endpoints: [StreamEndpoint], isCustom: Bool, onTokenExpired: (() -> Void)? = nil) {
         self.deviceKey = deviceKey
         self.endpoints = endpoints
@@ -73,6 +96,51 @@ final class StreamController: ObservableObject {
 
     private var isLanRoute: Bool {
         activeRoute == "LAN" || activeRoute == "LAN-UDP"
+    }
+
+    private func setFastUdp(_ u: DirectUdpTransport?) {
+        os_unfair_lock_lock(&sockLock)
+        _fastUdp = u
+        os_unfair_lock_unlock(&sockLock)
+    }
+
+    private func setFastMediaSocket(_ s: DirectWebSocket?) {
+        os_unfair_lock_lock(&sockLock)
+        _fastMediaSocket = s
+        os_unfair_lock_unlock(&sockLock)
+    }
+
+    private func setFastCtrlSocket(_ s: DirectWebSocket?) {
+        os_unfair_lock_lock(&sockLock)
+        _fastCtrlSocket = s
+        os_unfair_lock_unlock(&sockLock)
+    }
+
+    private func setFastScreenSize(w: Int, h: Int) {
+        os_unfair_lock_lock(&sockLock)
+        _fastScreenW = w
+        _fastScreenH = h
+        os_unfair_lock_unlock(&sockLock)
+    }
+
+    private func markFastCtrlSent() {
+        let now = CACurrentMediaTime()
+        os_unfair_lock_lock(&sockLock)
+        _fastLastCtrlSentAt = now
+        os_unfair_lock_unlock(&sockLock)
+    }
+
+    private func readFastCtrlSent() -> CFTimeInterval {
+        os_unfair_lock_lock(&sockLock)
+        let t = _fastLastCtrlSentAt
+        os_unfair_lock_unlock(&sockLock)
+        return t
+    }
+
+    private func clearFastCtrlSent() {
+        os_unfair_lock_lock(&sockLock)
+        _fastLastCtrlSentAt = 0
+        os_unfair_lock_unlock(&sockLock)
     }
 
     func setEndpoints(_ newEndpoints: [StreamEndpoint], onTokenExpired: (() -> Void)? = nil) {
@@ -86,7 +154,7 @@ final class StreamController: ObservableObject {
             if !stillValid || disconnected || self.currentState == .error || self.currentState == .reconnecting {
                 self.retryCount = 0
                 self.closeTransportsOnly(sendBye: false)
-                if !self.stopped && !newEndpoints.isEmpty {
+                if !self.stopped && !self.pausedByFocus && !newEndpoints.isEmpty {
                     self.connect(epIndex: 0)
                 }
             }
@@ -96,9 +164,9 @@ final class StreamController: ObservableObject {
     func startIfNeeded() {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
+            self.pausedByFocus = false
             self.stopped = false
             if self.perfActivity == nil {
-                // Force Apple iOS XNU scheduler & silicon clocks to MAX unthrottled real-time performance!
                 self.perfActivity = ProcessInfo.processInfo.beginActivity(
                     options: [.userInitiated, .latencyCritical],
                     reason: "CloudPhone Unthrottled Realtime Stream"
@@ -106,6 +174,29 @@ final class StreamController: ObservableObject {
             }
             if self.udpTransport != nil || self.mediaSocket != nil { return }
             self.connect(epIndex: 0)
+        }
+    }
+
+    /// Suspends hidden background preview streams while user focuses another device in Fullscreen.
+    func pauseForBackgroundFocus() {
+        videoQueue.async { [weak self] in
+            guard let self = self else { return }
+            if self.pausedByFocus { return }
+            self.pausedByFocus = true
+            self.stopped = true
+            self.closeTransportsOnly(sendBye: true)
+            if let act = self.perfActivity {
+                ProcessInfo.processInfo.endActivity(act)
+                self.perfActivity = nil
+            }
+            self.publishTelemetry { t in
+                if t.state != .standby {
+                    t.state = .idle
+                    t.fps = 0
+                    t.bitrateKbps = 0
+                    t.latencyMs = -1
+                }
+            }
         }
     }
 
@@ -121,7 +212,7 @@ final class StreamController: ObservableObject {
                     }
                 }
             }
-            self.requestKeyframeLocked()
+            self.requestKeyframeLocked(sendWireReset: true)
         }
     }
 
@@ -133,7 +224,7 @@ final class StreamController: ObservableObject {
                 if !useMetal {
                     box.metal?.invalidateDecoder()
                 }
-                self.requestKeyframeLocked()
+                self.requestKeyframeLocked(sendWireReset: true)
             }
         }
     }
@@ -171,6 +262,7 @@ final class StreamController: ObservableObject {
                 } else if let sock = self.mediaSocket, sock.isReady {
                     self.sendMedia(ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeWakeStandby))
                 } else {
+                    self.pausedByFocus = false
                     self.stopped = false
                     self.connect(epIndex: 0)
                 }
@@ -200,17 +292,18 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
             self.retryCount = 0
+            self.pausedByFocus = false
+            self.stopped = false
             self.closeTransportsOnly(sendBye: true)
-            if !self.stopped {
-                self.connect(epIndex: startIndex)
-            }
+            self.connect(epIndex: startIndex)
         }
     }
 
     func resumeFromBackground() {
         videoQueue.async { [weak self] in
-            guard let self = self, !self.stopped, self.currentState != .standby else { return }
+            guard let self = self, !self.stopped, !self.pausedByFocus, self.currentState != .standby else { return }
             self.parser.forceWaitKeyframe()
+            self.waitingKeySince = CACurrentMediaTime()
             if let layer = self.displayBox?.layer {
                 DispatchQueue.main.async {
                     layer.flush()
@@ -219,7 +312,6 @@ final class StreamController: ObservableObject {
             self.displayBox?.metal?.invalidateDecoder()
 
             if let udp = self.udpTransport {
-                // UDP is stateless & wakes instantly: send fresh HELLO + IDR sync!
                 udp.updateFlags(audioWanted: self.audioWanted, wakeWanted: self.wakeWanted)
                 udp.requestCleanIdr()
                 return
@@ -240,7 +332,7 @@ final class StreamController: ObservableObject {
                 self.closeTransportsOnly(sendBye: false)
                 if !self.stopped { self.connect(epIndex: 0) }
             }
-            self.videoQueue.asyncAfter(deadline: .now() + .milliseconds(600), execute: deadTimer)
+            self.videoQueue.asyncAfter(deadline: .now() + .milliseconds(700), execute: deadTimer)
 
             sock.sendPing { [weak self, weak sock] err in
                 guard !settled else { return }
@@ -252,7 +344,9 @@ final class StreamController: ObservableObject {
                     self.closeTransportsOnly(sendBye: false)
                     if !self.stopped { self.connect(epIndex: 0) }
                 } else {
-                    self.requestKeyframeLocked()
+                    self.consecutivePingFailures = 0
+                    self.pingInFlightSince = 0
+                    self.requestKeyframeLocked(sendWireReset: true)
                     if self.isCustom {
                         self.openCtrlLane(forMediaUrl: self.activeUrl)
                         if self.audioWanted {
@@ -268,6 +362,7 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self, self.isCustom else { return }
             self.parser.forceWaitKeyframe()
+            self.waitingKeySince = CACurrentMediaTime()
             let pkt = ScrcpyProtocol.encodeQualitySwitch(profile: profile)
             if let udp = self.udpTransport {
                 udp.sendControl(pkt, reliable: true)
@@ -279,7 +374,7 @@ final class StreamController: ObservableObject {
 
     func probeLanUpgrade() {
         videoQueue.async { [weak self] in
-            guard let self = self, !self.stopped, !self.probingLan, !self.isLanRoute else { return }
+            guard let self = self, !self.stopped, !self.pausedByFocus, !self.probingLan, !self.isLanRoute else { return }
             guard let lanEp = self.endpoints.first(where: { $0.route == "LAN-UDP" || $0.route == "LAN" }) else { return }
             self.probingLan = true
 
@@ -344,11 +439,30 @@ final class StreamController: ObservableObject {
         }
     }
 
-    // MARK: - Zero-Contention Express Touch & Control
+    // MARK: - Zero-Contention Express Touch & Control (Zero `videoQueue` bounce!)
 
     func sendTouch(action: UInt8, normX: Double, normY: Double, pointerId: Int64) {
-        let w = screenW
-        let h = screenH
+        let now = CACurrentMediaTime()
+        os_unfair_lock_lock(&sockLock)
+        let udp = _fastUdp
+        let ctrlSock = _fastCtrlSocket
+        let mediaSock = _fastMediaSocket
+        let w = _fastScreenW
+        let h = _fastScreenH
+        let isCloudMove = (!isCustom && udp == nil && action == ScrcpyProtocol.actionMove)
+        if isCloudMove {
+            // Coalesce Cloud TCP MOVE gently (~80Hz / 12ms) so fast scrolling never clogs proxy TCP buffers!
+            if now - _fastLastCloudMoveAt < 0.012 {
+                os_unfair_lock_unlock(&sockLock)
+                return
+            }
+            _fastLastCloudMoveAt = now
+        }
+        if action == ScrcpyProtocol.actionDown {
+            _fastLastCtrlSentAt = now
+        }
+        os_unfair_lock_unlock(&sockLock)
+
         let pkt = ScrcpyProtocol.encodeTouch(
             action: action,
             normX: normX,
@@ -357,66 +471,63 @@ final class StreamController: ObservableObject {
             screenW: w,
             screenH: h
         )
-        let reliable = (action != ScrcpyProtocol.actionMove)
-        if let udp = udpTransport {
-            udp.sendControl(pkt, reliable: reliable)
+        if let udp = udp {
+            udp.sendControl(pkt, reliable: action != ScrcpyProtocol.actionMove)
             return
         }
-        ctrlQueue.async { [weak self] in
-            self?.sendTcpCtrlPacketLocked(pkt)
+        let target: DirectWebSocket? = (ctrlSock?.isReady == true) ? ctrlSock : mediaSock
+        guard let sock = target, sock.isReady else { return }
+        if isCloudMove {
+            sock.sendMoveBinary(pkt, maxInFlight: 3)
+        } else {
+            // Direct thread-safe NWConnection send — ZERO bounce behind videoQueue H.264 parsing!
+            sock.sendBinary(pkt)
         }
     }
 
     func sendKeyPress(_ key: ScrcpyProtocol.Keycode) {
         let down = ScrcpyProtocol.encodeKey(action: ScrcpyProtocol.actionDown, keycode: key.rawValue)
         let up = ScrcpyProtocol.encodeKey(action: ScrcpyProtocol.actionUp, keycode: key.rawValue)
-        if let udp = udpTransport {
-            udp.sendControl(down, reliable: true)
-            udp.sendControl(up, reliable: true)
-            return
-        }
-        ctrlQueue.async { [weak self] in
-            self?.sendTcpCtrlPacketLocked(down)
-            self?.sendTcpCtrlPacketLocked(up)
-        }
+        markFastCtrlSent()
+        sendPriorityControl(down, reliable: true)
+        sendPriorityControl(up, reliable: true)
     }
 
     func sendText(_ text: String) {
         let pkts = ScrcpyProtocol.encodeTextOrClipboard(text)
-        if let udp = udpTransport {
-            for pkt in pkts { udp.sendControl(pkt, reliable: true) }
-            return
-        }
-        ctrlQueue.async { [weak self] in
-            for pkt in pkts { self?.sendTcpCtrlPacketLocked(pkt) }
+        markFastCtrlSent()
+        for pkt in pkts {
+            sendPriorityControl(pkt, reliable: true)
         }
     }
 
     func sendRotate() {
-        let pkt = ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeRotateDevice)
-        if let udp = udpTransport {
-            udp.sendControl(pkt, reliable: true)
-            return
-        }
-        ctrlQueue.async { [weak self] in
-            self?.sendTcpCtrlPacketLocked(pkt)
-        }
+        markFastCtrlSent()
+        sendPriorityControl(ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeRotateDevice), reliable: true)
     }
 
     func sendScreenPowerMode(on: Bool) {
-        let pkt = ScrcpyProtocol.encodeScreenPowerMode(on: on)
-        if let udp = udpTransport {
-            udp.sendControl(pkt, reliable: true)
+        sendPriorityControl(ScrcpyProtocol.encodeScreenPowerMode(on: on), reliable: true)
+    }
+
+    private func sendPriorityControl(_ pkt: Data, reliable: Bool) {
+        os_unfair_lock_lock(&sockLock)
+        let udp = _fastUdp
+        let ctrlSock = _fastCtrlSocket
+        let mediaSock = _fastMediaSocket
+        os_unfair_lock_unlock(&sockLock)
+
+        if let udp = udp {
+            udp.sendControl(pkt, reliable: reliable)
             return
         }
-        ctrlQueue.async { [weak self] in
-            self?.sendTcpCtrlPacketLocked(pkt)
-        }
+        let target: DirectWebSocket? = (ctrlSock?.isReady == true) ? ctrlSock : mediaSock
+        target?.sendBinary(pkt)
     }
 
     func requestKeyframe() {
         videoQueue.async { [weak self] in
-            self?.requestKeyframeLocked()
+            self?.requestKeyframeLocked(sendWireReset: true)
         }
     }
 
@@ -424,6 +535,7 @@ final class StreamController: ObservableObject {
         videoQueue.async { [weak self] in
             guard let self = self else { return }
             self.stopped = true
+            self.pausedByFocus = false
             self.closeTransportsOnly(sendBye: true)
             if let act = self.perfActivity {
                 ProcessInfo.processInfo.endActivity(act)
@@ -438,7 +550,7 @@ final class StreamController: ObservableObject {
     private func connect(epIndex: Int) {
         clearTimers()
         closeTransportsOnly(sendBye: false)
-        guard !stopped, !endpoints.isEmpty else { return }
+        guard !stopped, !pausedByFocus, !endpoints.isEmpty else { return }
 
         let idx = epIndex < endpoints.count ? epIndex : 0
         let ep = endpoints[idx]
@@ -448,6 +560,11 @@ final class StreamController: ObservableObject {
         activeRoute = ep.route
         extTicksSinceLanProbe = 0
         rttPingMs = -1
+        pingInFlightSince = 0
+        consecutivePingFailures = 0
+        waitingKeySince = 0
+        backpressureCount = 0
+        clearFastCtrlSent()
         parser.reset()
         LowLatencyAudioEngine.shared.setLanMode(ep.route == "LAN" || ep.route == "LAN-UDP")
 
@@ -470,8 +587,8 @@ final class StreamController: ObservableObject {
             return
         }
         udpTransport = udp
+        setFastUdp(udp)
 
-        // Fast-try timeout: 350ms for LAN-UDP, 950ms for WAN-UDP -> automatically falls back to next endpoint!
         if hasFallback {
             let ms = (ep.route == "LAN-UDP") ? 350 : 950
             let item = DispatchWorkItem { [weak self, weak udp] in
@@ -496,6 +613,7 @@ final class StreamController: ObservableObject {
             if w >= 64 && h >= 64 && (w != self.screenW || h != self.screenH) {
                 self.screenW = w
                 self.screenH = h
+                self.setFastScreenSize(w: w, h: h)
                 self.publishTelemetry { t in
                     t.videoWidth = w
                     t.videoHeight = h
@@ -541,7 +659,6 @@ final class StreamController: ObservableObject {
         }
 
         udp.onFrameDropped = { [weak self] in
-            // Frame lost >1 packet in a FEC group -> lock cleanly onto next live IDR (<=1s), zero green smudges!
             self?.parser.forceWaitKeyframe()
         }
 
@@ -590,6 +707,7 @@ final class StreamController: ObservableObject {
 
         let sock = DirectWebSocket(url: url, queue: videoQueue)
         mediaSocket = sock
+        setFastMediaSocket(sock)
 
         if isLanFastTry {
             let item = DispatchWorkItem { [weak self, weak sock] in
@@ -601,12 +719,21 @@ final class StreamController: ObservableObject {
             }
             fastFallbackWorkItem = item
             videoQueue.asyncAfter(deadline: .now() + .milliseconds(700), execute: item)
+        } else if !isCustom {
+            // Bestmoon Cloud initial handshake timeout: if proxy accepts TCP/WS or hangs silently > 8s with 0 video, reconnect!
+            let item = DispatchWorkItem { [weak self, weak sock] in
+                guard let self = self, let sock = sock, self.mediaSocket === sock else { return }
+                if !self.parser.streamingStarted && self.currentState != .error && self.currentState != .standby {
+                    self.handleTransportClosed()
+                }
+            }
+            fastFallbackWorkItem = item
+            videoQueue.asyncAfter(deadline: .now() + .milliseconds(8000), execute: item)
         }
 
         sock.onMessage = { [weak self, weak sock] msg in
             guard let self = self, let sock = sock, self.mediaSocket === sock else { return }
-            self.fastFallbackWorkItem?.cancel()
-            self.fastFallbackWorkItem = nil
+            self.consecutivePingFailures = 0
             switch msg {
             case .text(let txt):
                 _ = self.handleJsonText(txt)
@@ -637,12 +764,15 @@ final class StreamController: ObservableObject {
             guard let self = self else { return }
             self.ctrlSocket?.close()
             self.ctrlSocket = nil
+            self.setFastCtrlSocket(nil)
             let ct = DirectWebSocket(url: url, queue: self.ctrlQueue)
             self.ctrlSocket = ct
+            self.setFastCtrlSocket(ct)
             ct.onClose = { [weak self, weak ct] _ in
                 guard let self = self, let ct = ct else { return }
                 if self.ctrlSocket === ct {
                     self.ctrlSocket = nil
+                    self.setFastCtrlSocket(nil)
                 }
             }
             ct.start()
@@ -650,15 +780,21 @@ final class StreamController: ObservableObject {
     }
 
     private func handleBinaryMessage(_ raw: Data) {
-        if raw.count > 10 && raw[0] == 0xA1 && raw[1] == 0x50 {
+        guard !raw.isEmpty else { return }
+        let base = raw.startIndex
+        let b0 = raw[base]
+
+        if raw.count > 10 && b0 == 0xA1 && raw[base + 1] == 0x50 {
             if audioWanted {
                 LowLatencyAudioEngine.shared.feedAdpcmPacket(raw)
             }
             return
         }
 
-        if raw.count > 2 && raw[0] == 0xA2 {
-            let payload = raw.subdata(in: 2..<raw.count)
+        if raw.count > 2 && b0 == 0xA2 {
+            fastFallbackWorkItem?.cancel()
+            fastFallbackWorkItem = nil
+            let payload = raw.subdata(in: (base + 2)..<(base + raw.count))
             let (justStarted, sample) = parser.pushFramedPacket(payload: payload)
             if justStarted {
                 onTcpStreamStarted()
@@ -669,7 +805,7 @@ final class StreamController: ObservableObject {
             return
         }
 
-        if raw.count >= 2 && raw.count < 128 && raw[0] == 0x7B,
+        if raw.count >= 2 && raw.count < 128 && b0 == 0x7B,
            let txt = String(data: raw, encoding: .utf8),
            handleJsonText(txt) {
             return
@@ -677,10 +813,15 @@ final class StreamController: ObservableObject {
 
         let (justStarted, samples) = parser.pushRawMessage(raw)
         if justStarted {
+            fastFallbackWorkItem?.cancel()
+            fastFallbackWorkItem = nil
             onTcpStreamStarted()
         }
         for s in samples {
             emitSampleDirect(s)
+        }
+        if parser.isWaitingForKeyframe && waitingKeySince == 0 {
+            waitingKeySince = CACurrentMediaTime()
         }
         scheduleTailFlush()
     }
@@ -688,6 +829,8 @@ final class StreamController: ObservableObject {
     private func onTcpStreamStarted() {
         retryCount = 0
         hasConnectedOnce = true
+        consecutivePingFailures = 0
+        pingInFlightSince = 0
         LowLatencyAudioEngine.shared.setLanMode(isLanRoute)
         publishTelemetry { t in
             t.state = .streaming
@@ -705,24 +848,78 @@ final class StreamController: ObservableObject {
         }
     }
 
-    private func measureTcpRttPing() {
+    private func runTcpWatchdogTick() {
         guard let sock = mediaSocket, sock.isReady else { return }
-        let t0 = CACurrentMediaTime()
-        sock.sendPing { [weak self, weak sock] err in
-            guard let self = self, let sock = sock, self.mediaSocket === sock, err == nil else { return }
-            let ms = (CACurrentMediaTime() - t0) * 1000.0
-            if ms >= 0 && ms < 5000 {
-                self.rttPingMs = self.rttPingMs < 0 ? ms : (self.rttPingMs * 0.6 + ms * 0.4)
+        let now = CACurrentMediaTime()
+
+        // 1. Detect hung `waitingForKey` on Bestmoon Cloud (e.g. server ignored opcode 17 or decoder reset loop)
+        if !isCustom && parser.isWaitingForKeyframe {
+            if waitingKeySince == 0 {
+                waitingKeySince = now
+            } else if now - waitingKeySince >= 2.2 && (parser.droppedWhileWaiting >= 6 || bytesThisSecond > 0) {
+                waitingKeySince = 0
+                if now - lastWatchdogLogAt >= 2.0 {
+                    lastWatchdogLogAt = now
+                    handleTransportClosed()
+                }
+                return
             }
+        } else {
+            waitingKeySince = 0
+        }
+
+        // 2. Check if an in-flight Ping timed out (> 3.5s)
+        if pingInFlightSince > 0 && now - pingInFlightSince >= 3.5 {
+            pingInFlightSince = 0
+            consecutivePingFailures += 1
+            if consecutivePingFailures >= 2 || (now - sock.lastAnyRxAt >= 6.5) {
+                handleTransportClosed()
+                return
+            }
+        }
+
+        // 3. Touch-response probe: if user tapped and zero bytes/pongs arrived in >= 2.5s, ping right away
+        let lastTap = readFastCtrlSent()
+        let needTouchProbe = (lastTap > 0 && sock.lastAnyRxAt < lastTap && (now - lastTap) >= 2.5)
+        let needPeriodicPing = (statsTickCount % 2 == 1)
+
+        if pingInFlightSince == 0 && (needTouchProbe || needPeriodicPing) {
+            pingInFlightSince = now
+            let t0 = now
+            sock.sendPing { [weak self, weak sock] err in
+                guard let self = self, let sock = sock, self.mediaSocket === sock else { return }
+                self.pingInFlightSince = 0
+                if let _ = err {
+                    self.consecutivePingFailures += 1
+                    if self.consecutivePingFailures >= 2 {
+                        self.handleTransportClosed()
+                    }
+                    return
+                }
+                self.consecutivePingFailures = 0
+                let ms = (CACurrentMediaTime() - t0) * 1000.0
+                if ms >= 0 && ms < 5000 {
+                    self.rttPingMs = self.rttPingMs < 0 ? ms : (self.rttPingMs * 0.6 + ms * 0.4)
+                }
+            }
+        }
+
+        // 4. Hard silent-proxy stall fallback: nothing at all received (no video, no text, no pong) for >= 8.0s
+        if currentState == .streaming && (now - sock.lastAnyRxAt) >= 8.0 {
+            handleTransportClosed()
         }
     }
 
     private func emitSampleDirect(_ sample: ParsedVideoSample) {
         fpsFrames += 1
+        if sample.isKeyframe {
+            waitingKeySince = 0
+        }
         var dimsChanged = false
         if sample.width != screenW || sample.height != screenH {
             screenW = sample.width
             screenH = sample.height
+            setFastScreenSize(w: sample.width, h: sample.height)
             dimsChanged = true
             publishTelemetry { t in
                 t.videoWidth = sample.width
@@ -739,17 +936,29 @@ final class StreamController: ObservableObject {
         }
         guard let layer = box.layer else { return }
         if layer.status == .failed {
+            backpressureCount = 0
             layer.flush()
-            requestKeyframeLocked()
+            requestKeyframeLocked(sendWireReset: true)
             if !sample.isKeyframe { return }
         } else if dimsChanged {
+            backpressureCount = 0
             layer.flush()
         } else if !layer.isReadyForMoreMediaData {
-            layer.flush()
-            if !sample.isKeyframe {
-                parser.forceWaitKeyframe()
+            backpressureCount += 1
+            let limit = isCustom ? 2 : 6
+            if backpressureCount >= limit {
+                backpressureCount = 0
+                layer.flush()
+                if !sample.isKeyframe {
+                    parser.forceWaitKeyframe()
+                    waitingKeySince = CACurrentMediaTime()
+                    return
+                }
+            } else {
                 return
             }
+        } else {
+            backpressureCount = 0
         }
         layer.enqueue(sample.sampleBuffer)
     }
@@ -777,11 +986,15 @@ final class StreamController: ObservableObject {
         }
         if code == 1 { return true }
         if code == 2 {
+            fastFallbackWorkItem?.cancel()
+            fastFallbackWorkItem = nil
             let reason = (json["reason"] as? String) ?? "Đang khởi động..."
             publishTelemetry { $0.state = .reconnecting; $0.message = reason }
             return true
         }
         if code == 3 {
+            fastFallbackWorkItem?.cancel()
+            fastFallbackWorkItem = nil
             if wakeWanted {
                 sendMedia(ScrcpyProtocol.encodeEmpty(ScrcpyProtocol.typeWakeStandby))
                 publishTelemetry { $0.state = .connecting; $0.message = "" }
@@ -814,7 +1027,7 @@ final class StreamController: ObservableObject {
 
     private func handleTransportClosed() {
         closeTransportsOnly(sendBye: false)
-        if stopped || currentState == .error || (currentState == .standby && !wakeWanted) {
+        if stopped || pausedByFocus || currentState == .error || (currentState == .standby && !wakeWanted) {
             return
         }
         let delays = [180, 450, 900, 1800, 3200]
@@ -832,19 +1045,12 @@ final class StreamController: ObservableObject {
         mediaSocket?.sendBinary(data)
     }
 
-    private func sendTcpCtrlPacketLocked(_ data: Data) {
-        if let ct = ctrlSocket, ct.isReady {
-            ct.sendBinary(data)
-            return
-        }
-        videoQueue.async { [weak self] in
-            guard let self = self, let m = self.mediaSocket, m.isReady else { return }
-            m.sendBinary(data)
-        }
-    }
-
-    private func requestKeyframeLocked() {
+    private func requestKeyframeLocked(sendWireReset: Bool) {
         parser.forceWaitKeyframe()
+        if waitingKeySince == 0 {
+            waitingKeySince = CACurrentMediaTime()
+        }
+        guard sendWireReset else { return }
         let now = CACurrentMediaTime()
         if now - lastKeyReqAt >= 0.45 {
             lastKeyReqAt = now
@@ -867,8 +1073,8 @@ final class StreamController: ObservableObject {
             self.fpsFrames = 0
             let kbps = (self.bytesThisSecond * 8) / 1000
             self.bytesThisSecond = 0
-            if self.udpTransport == nil && self.currentState == .streaming && self.statsTickCount % 2 == 1 {
-                self.measureTcpRttPing()
+            if self.udpTransport == nil && self.currentState == .streaming {
+                self.runTcpWatchdogTick()
             }
             let lat = self.rttPingMs >= 0 ? Int(self.rttPingMs.rounded()) : -1
             self.publishTelemetry { t in
@@ -902,10 +1108,21 @@ final class StreamController: ObservableObject {
 
     private func closeTransportsOnly(sendBye: Bool) {
         clearTimers()
-        udpTransport?.close(sendBye: sendBye)
+        pingInFlightSince = 0
+        consecutivePingFailures = 0
+        waitingKeySince = 0
+        backpressureCount = 0
+
+        let oldUdp = udpTransport
+        let oldMedia = mediaSocket
         udpTransport = nil
-        mediaSocket?.close()
         mediaSocket = nil
+        setFastUdp(nil)
+        setFastMediaSocket(nil)
+        setFastCtrlSocket(nil)
+
+        oldUdp?.close(sendBye: sendBye)
+        oldMedia?.close()
         ctrlQueue.async { [weak self] in
             self?.ctrlSocket?.close()
             self?.ctrlSocket = nil
@@ -932,6 +1149,7 @@ final class StreamSessionPool {
     static let shared = StreamSessionPool()
 
     private var map: [String: StreamController] = [:]
+    private var focusedKey: String? = nil
     private let pathMonitor = NWPathMonitor()
     private let monitorQueue = DispatchQueue(label: "com.cloudphone.ios.net")
 
@@ -953,7 +1171,9 @@ final class StreamSessionPool {
     ) -> StreamController {
         if let existing = map[deviceKey] {
             existing.setEndpoints(endpoints, onTokenExpired: onTokenExpired)
-            existing.startIfNeeded()
+            if focusedKey == nil || focusedKey == deviceKey {
+                existing.startIfNeeded()
+            }
             return existing
         }
         let ctrl = StreamController(
@@ -963,8 +1183,32 @@ final class StreamSessionPool {
             onTokenExpired: onTokenExpired
         )
         map[deviceKey] = ctrl
-        ctrl.startIfNeeded()
+        if focusedKey == nil || focusedKey == deviceKey {
+            ctrl.startIfNeeded()
+        }
         return ctrl
+    }
+
+    /// Pauses ALL other hidden preview streams when user opens a device in Fullscreen!
+    func focusOnly(_ key: String) {
+        focusedKey = key
+        for (k, ctrl) in map {
+            if k == key {
+                ctrl.startIfNeeded()
+            } else {
+                ctrl.pauseForBackgroundFocus()
+            }
+        }
+    }
+
+    func clearFocus() {
+        focusedKey = nil
+    }
+
+    func pauseAll() {
+        for ctrl in map.values {
+            ctrl.pauseForBackgroundFocus()
+        }
     }
 
     func updateIfExists(deviceKey: String, endpoints: [StreamEndpoint]) {
@@ -979,7 +1223,8 @@ final class StreamSessionPool {
     }
 
     func onNetworkChanged() {
-        for ctrl in map.values {
+        for (k, ctrl) in map {
+            if let fk = focusedKey, fk != k { continue }
             if ctrl.telemetry.state == .reconnecting || ctrl.telemetry.state == .idle {
                 ctrl.reconnect(startIndex: 0)
             } else if ctrl.telemetry.state == .streaming && ctrl.telemetry.route != "LAN" && ctrl.telemetry.route != "LAN-UDP" {
@@ -989,7 +1234,8 @@ final class StreamSessionPool {
     }
 
     func ensureAllAliveOnResume() {
-        for ctrl in map.values {
+        for (k, ctrl) in map {
+            if let fk = focusedKey, fk != k { continue }
             if ctrl.telemetry.state == .standby { continue }
             if ctrl.telemetry.state == .reconnecting || ctrl.telemetry.state == .idle {
                 ctrl.reconnect(startIndex: 0)

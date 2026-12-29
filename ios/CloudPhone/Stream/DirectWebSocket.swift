@@ -1,9 +1,12 @@
 import Foundation
 import Network
+import QuartzCore
+import os
 
-/// Ultra-low-latency WebSocket built directly on Apple `Network.framework` (`NWConnection` + `NWProtocolWebSocket`).
+/// Ultra-low-latency thread-safe WebSocket built directly on Apple `Network.framework` (`NWConnection` + `NWProtocolWebSocket`).
 /// - `TCP_NODELAY = true` for immediate 0ms touch & frame delivery.
-/// - Default `.bestEffort` serviceClass so home ISP Wi-Fi routers keep full 802.11ac/ax A-MPDU throughput (no DSCP throttling).
+/// - Thread-safe `sendBinary` / `sendMoveBinary` so touch packets fire straight from `ctrlQueue` with ZERO `videoQueue` bounce!
+/// - Tracks `lastAnyRxAt` across `.binary`, `.text`, and `.pong` for strict half-open proxy freeze detection.
 final class DirectWebSocket {
     enum Message {
         case data(Data)
@@ -13,13 +16,30 @@ final class DirectWebSocket {
     private let url: URL
     private let queue: DispatchQueue
     private let connection: NWConnection
+
+    private var lock = os_unfair_lock_s()
     private var closed = false
+    private var ready = false
+    private var pendingMoves: Int = 0
+    private var _lastAnyRxAt: CFTimeInterval = 0
 
     var onOpen: (() -> Void)?
     var onMessage: ((Message) -> Void)?
     var onClose: ((Error?) -> Void)?
 
-    private(set) var isReady = false
+    var isReady: Bool {
+        os_unfair_lock_lock(&lock)
+        let r = ready && !closed
+        os_unfair_lock_unlock(&lock)
+        return r
+    }
+
+    var lastAnyRxAt: CFTimeInterval {
+        os_unfair_lock_lock(&lock)
+        let t = _lastAnyRxAt
+        os_unfair_lock_unlock(&lock)
+        return t
+    }
 
     init(url: URL, queue: DispatchQueue) {
         self.url = url
@@ -29,7 +49,9 @@ final class DirectWebSocket {
         let tcp = NWProtocolTCP.Options()
         tcp.noDelay = true
         tcp.enableKeepalive = true
-        tcp.keepaliveIdle = 15
+        tcp.keepaliveIdle = 10
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 3
         tcp.connectionTimeout = 8
 
         let tls: NWProtocolTLS.Options? = isSecure ? NWProtocolTLS.Options() : nil
@@ -44,12 +66,28 @@ final class DirectWebSocket {
         self.connection = NWConnection(to: .url(url), using: params)
     }
 
+    private func markRxNow() {
+        let now = CACurrentMediaTime()
+        os_unfair_lock_lock(&lock)
+        _lastAnyRxAt = now
+        os_unfair_lock_unlock(&lock)
+    }
+
     func start() {
+        markRxNow()
         connection.stateUpdateHandler = { [weak self] state in
-            guard let self = self, !self.closed else { return }
+            guard let self = self else { return }
             switch state {
             case .ready:
-                self.isReady = true
+                let now = CACurrentMediaTime()
+                os_unfair_lock_lock(&self.lock)
+                if self.closed {
+                    os_unfair_lock_unlock(&self.lock)
+                    return
+                }
+                self.ready = true
+                self._lastAnyRxAt = now
+                os_unfair_lock_unlock(&self.lock)
                 self.onOpen?()
                 self.receiveNext()
             case .failed(let err):
@@ -68,34 +106,88 @@ final class DirectWebSocket {
         connection.start(queue: queue)
     }
 
+    /// Thread-safe priority send (never dropped; safe to call straight from `ctrlQueue` or `videoQueue`).
     func sendBinary(_ data: Data) {
-        guard !closed, isReady else { return }
+        os_unfair_lock_lock(&lock)
+        let ok = ready && !closed
+        os_unfair_lock_unlock(&lock)
+        guard ok else { return }
+
         let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
         let ctx = NWConnection.ContentContext(identifier: "ws-bin", metadata: [meta])
         connection.send(content: data, contentContext: ctx, isComplete: true, completion: .idempotent)
     }
 
+    /// Thread-safe backpressure-capped send for high-frequency `ACTION_MOVE` events over WAN/Cloud TCP.
+    /// Prevents flooding cloud proxy input buffers when scrolling fast while keeping DOWN/UP instant!
+    func sendMoveBinary(_ data: Data, maxInFlight: Int = 3) {
+        os_unfair_lock_lock(&lock)
+        guard ready && !closed && pendingMoves < maxInFlight else {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
+        pendingMoves += 1
+        os_unfair_lock_unlock(&lock)
+
+        let meta = NWProtocolWebSocket.Metadata(opcode: .binary)
+        let ctx = NWConnection.ContentContext(identifier: "ws-move", metadata: [meta])
+        connection.send(content: data, contentContext: ctx, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            guard let self = self else { return }
+            os_unfair_lock_lock(&self.lock)
+            if self.pendingMoves > 0 { self.pendingMoves -= 1 }
+            os_unfair_lock_unlock(&self.lock)
+        })
+    }
+
+    /// Single-fire WebSocket Ping with guaranteed heap-stable lock, single completion call, and `lastAnyRxAt` refresh.
     func sendPing(completion: @escaping (Error?) -> Void) {
-        guard !closed, isReady else {
+        guard isReady else {
             completion(NWError.posix(.ENOTCONN))
             return
         }
+        final class PingOnceBox {
+            private var lock = os_unfair_lock_s()
+            private var done = false
+            func tryFire() -> Bool {
+                os_unfair_lock_lock(&lock)
+                defer { os_unfair_lock_unlock(&lock) }
+                if done { return false }
+                done = true
+                return true
+            }
+        }
+        let once = PingOnceBox()
+        let finishOnce: (Error?) -> Void = { [weak self] err in
+            guard once.tryFire() else { return }
+            if err == nil {
+                self?.markRxNow()
+            }
+            completion(err)
+        }
+
         let meta = NWProtocolWebSocket.Metadata(opcode: .ping)
         meta.setPongHandler(queue) { err in
-            completion(err)
+            finishOnce(err)
         }
         let ctx = NWConnection.ContentContext(identifier: "ws-ping", metadata: [meta])
         connection.send(content: Data([1]), contentContext: ctx, isComplete: true, completion: .contentProcessed { err in
             if let err = err {
-                completion(err)
+                finishOnce(err)
             }
         })
     }
 
     func close() {
-        guard !closed else { return }
+        os_unfair_lock_lock(&lock)
+        if closed {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
         closed = true
-        isReady = false
+        ready = false
+        pendingMoves = 0
+        os_unfair_lock_unlock(&lock)
+
         onOpen = nil
         onMessage = nil
         onClose = nil
@@ -104,13 +196,24 @@ final class DirectWebSocket {
     }
 
     private func receiveNext() {
-        guard !closed else { return }
+        os_unfair_lock_lock(&lock)
+        let isClosed = closed
+        os_unfair_lock_unlock(&lock)
+        guard !isClosed else { return }
+
         connection.receiveMessage { [weak self] data, context, _, error in
-            guard let self = self, !self.closed else { return }
+            guard let self = self else { return }
+            os_unfair_lock_lock(&self.lock)
+            let isClosedNow = self.closed
+            os_unfair_lock_unlock(&self.lock)
+            guard !isClosedNow else { return }
+
             if let err = error {
                 self.finish(error: err)
                 return
             }
+
+            self.markRxNow()
 
             if let meta = context?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata {
                 switch meta.opcode {
@@ -132,16 +235,26 @@ final class DirectWebSocket {
                 self.onMessage?(.data(d))
             }
 
-            if !self.closed {
+            os_unfair_lock_lock(&self.lock)
+            let stillOpen = !self.closed
+            os_unfair_lock_unlock(&self.lock)
+            if stillOpen {
                 self.receiveNext()
             }
         }
     }
 
     private func finish(error: Error?) {
-        guard !closed else { return }
+        os_unfair_lock_lock(&lock)
+        if closed {
+            os_unfair_lock_unlock(&lock)
+            return
+        }
         closed = true
-        isReady = false
+        ready = false
+        pendingMoves = 0
+        os_unfair_lock_unlock(&lock)
+
         let cb = onClose
         onOpen = nil
         onMessage = nil
